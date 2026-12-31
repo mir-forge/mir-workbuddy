@@ -29,37 +29,41 @@ async function buildRenderer() {
   console.log('[build] Building renderer entry -> main.js + mir.css ...');
   cleanTmp();
   mkdirSync(tmpOut, { recursive: true });
-  await build({
-    root,
-    configFile: false,
-    plugins: [vue()],
-    build: {
-      outDir: tmpOut,
-      emptyOutDir: true,
-      lib: {
-        entry: resolve(root, 'src/renderer/index.js'),
-        formats: ['es'],
-        fileName: () => 'main.js'
-      },
-      rollupOptions: {
-        external: ['vue', 'pinia', 'electron']
-      },
-      cssCodeSplit: false,
-      target: 'esnext',
-      minify: false,
-      sourcemap: true
+  try {
+    await build({
+      root,
+      configFile: false,
+      plugins: [vue()],
+      build: {
+        outDir: tmpOut,
+        emptyOutDir: true,
+        lib: {
+          entry: resolve(root, 'src/renderer/index.js'),
+          formats: ['es'],
+          fileName: () => 'main.js'
+        },
+        rollupOptions: {
+          external: ['vue', 'pinia', 'electron']
+        },
+        cssCodeSplit: false,
+        target: 'esnext',
+        minify: false,
+        sourcemap: true
+      }
+    });
+
+    for (const name of ARTIFACTS) moveIntoRepo(tmpOut, name);
+
+    // Vite lib mode names the stylesheet after the package; normalize it to mir.css
+    const cssName = readdirSync(tmpOut).find((f) => f.endsWith('.css'));
+    if (cssName) {
+      moveIntoRepo(tmpOut, cssName, 'mir.css');
+      console.log(`[build] Renamed ${cssName} -> mir.css`);
     }
-  });
-
-  for (const name of ARTIFACTS) moveIntoRepo(tmpOut, name);
-
-  // Vite lib mode names the stylesheet after the package; normalize it to mir.css
-  const cssName = readdirSync(tmpOut).find((f) => f.endsWith('.css'));
-  if (cssName) {
-    moveIntoRepo(tmpOut, cssName, 'mir.css');
-    console.log(`[build] Renamed ${cssName} -> mir.css`);
+  } finally {
+    // 失败时也清掉临时目录（否则 .build-tmp 会留在仓库里）
+    cleanTmp();
   }
-  cleanTmp();
 }
 
 async function buildMain() {

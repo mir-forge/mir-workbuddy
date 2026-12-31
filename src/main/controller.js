@@ -152,15 +152,23 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   }
 
   /**
-   * 加载当前激活的上游。**启动时若激活的快照坏了（或缺失），自动落回 vendor 内置版并把
-   * 激活指针复位**——否则一个坏指针会让插件每次启动都直接失败（P3-7）。
+   * 加载当前激活的上游。
+   *
+   * `fallback` 的语义（P3-N1）：
+   *   - `true`（默认，**只用于启动路径 `init()`**）：激活的快照加载失败时自动落回 vendor
+   *     内置版并把激活指针复位——否则一个坏指针会让插件每次启动都直接失败（P3-7）。
+   *   - `false`（**`upstreamActivate` / `upstreamInstall` / `recoverUpstream` 必须传**）：异常
+   *     原样冒泡，由上层 `recoverUpstream` 决定回退到 `previous`（previous 是快照就回到那个
+   *     快照），并把失败如实报给调用方（IPC 返回 ok:false，面板显示失败）。
+   *     如果不传 false，切换失败会被这里「静默降级 vendor + 返回成功」，导致面板报成功、
+   *     原本可用的上一个快照也被一起降级（复验方报告的 P3-N1）。
    */
-  async function reloadHost() {
+  async function reloadHost({ fallback = true } = {}) {
     const info = upstream.resolveActive();
     try {
       return await loadFromInfo(info);
     } catch (err) {
-      if (info.source !== 'snapshot') throw err;
+      if (!fallback || info.source !== 'snapshot') throw err;
       log.warn(
         `[mir-workbuddy] active snapshot ${info.version} failed to load (${redactLogText(err?.message || err)}); falling back to the bundled upstream`
       );
@@ -477,7 +485,8 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     const revertTo = previous?.source === 'snapshot' ? previous.version : 'vendor';
     try {
       await upstream.activate(revertTo);
-      await reloadHost();
+      // fallback:false —— 回退目标本身加载失败也要冒泡，才能走到下面的 forced-vendor 分支
+      await reloadHost({ fallback: false });
       return { recoveredTo: revertTo };
     } catch (revertErr) {
       log.warn(
@@ -486,7 +495,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     }
     upstream.resetToVendor();
     try {
-      await reloadHost();
+      await reloadHost({ fallback: false });
       return { recoveredTo: 'vendor', forced: true };
     } catch (vendorErr) {
       log.error(`[mir-workbuddy] bundled upstream failed to load after ${redactLogText(failure)}: ${redactLogText(vendorErr?.message || vendorErr)}`);
@@ -497,7 +506,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   async function upstreamInstall(version) {
     const res = await upstream.install(version);
     try {
-      await reloadHost();
+      await reloadHost({ fallback: false });
     } catch (err) {
       const recovery = await recoverUpstream(res.previous, err?.message || String(err));
       const where = recovery.recoveredTo || 'previous';
@@ -511,7 +520,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   async function upstreamActivate(version) {
     const res = await upstream.activate(version);
     try {
-      await reloadHost();
+      await reloadHost({ fallback: false });
     } catch (err) {
       const recovery = await recoverUpstream(res.previous, err?.message || String(err));
       const where = recovery.recoveredTo || 'previous';

@@ -17,7 +17,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative, resolve } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(import.meta.url), '..', '..');
@@ -52,11 +52,13 @@ function walk(target, out) {
   if (st.isFile()) out.push(target);
 }
 
-/** 目标路径解析：先按当前目录，找不到再按仓库根（`node scripts/check.mjs src/main` 从任何 cwd 都能跑）。 */
+/**
+ * 目标路径解析：**一律相对本脚本所属仓库根**（脚本位置往上两层），不看当前工作目录。
+ * 否则在另一个也有同名 `src/` 的目录里跑 `node <repo>/scripts/check.mjs src/main` 会扫错目录。
+ * 绝对路径原样使用（`resolve(root, '/abs/x') === '/abs/x'`）。
+ */
 export function resolveTarget(target) {
-  const fromCwd = resolve(process.cwd(), target);
-  if (existsSync(fromCwd)) return fromCwd;
-  return resolve(root, target);
+  return resolve(root, String(target));
 }
 
 /** 收集要校验的文件（去重、排序）。 */
@@ -152,8 +154,9 @@ function main() {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 
+  const relPath = (file) => (relative(root, file) || file).split(sep).join('/');
   const checked = results.map((r) => ({
-    file: relative(root, r.file) || r.file,
+    file: relPath(r.file),
     units: r.units,
     ok: r.ok
   }));
@@ -162,12 +165,26 @@ function main() {
   const vueCount = results.filter((r) => extOf(r.file) === '.vue').length;
 
   if (json) {
-    console.log(JSON.stringify({ ok: failed.length === 0, files: checked.length, units: unitCount, vue: vueCount, failures: failed.map((r) => ({ file: relative(root, r.file), errors: r.errors })) }, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ok: failed.length === 0,
+          files: checked.length,
+          units: unitCount,
+          vue: vueCount,
+          // 被校验文件清单（相对仓库根、'/' 分隔、已排序）：测试据此逐项核对「每个文件都被校验到」
+          checked: checked.map(({ file, units }) => ({ file, units })),
+          failures: failed.map((r) => ({ file: relPath(r.file), errors: r.errors }))
+        },
+        null,
+        2
+      )
+    );
     process.exit(failed.length === 0 ? 0 : 1);
   }
 
   for (const r of failed) {
-    console.error(`[check] FAILED ${relative(root, r.file)}`);
+    console.error(`[check] FAILED ${relPath(r.file)}`);
     for (const err of r.errors) console.error(`         ${err.split('\n').join('\n         ')}`);
   }
   console.log(

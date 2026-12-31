@@ -33,6 +33,62 @@ function createFakeCtx() {
   };
 }
 
+
+/** 已知可用快照：直接拷贝 vendored 上游。 */
+function writeRealSnapshot(dataDir, version) {
+  const dir = join(dataDir, 'upstream-snapshots', version);
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(join(root, 'vendor', 'upstream', 'index.mjs'), join(dir, 'index.mjs'));
+  copyFileSync(join(root, 'vendor', 'upstream', 'package.json'), join(dir, 'package.json'));
+  writeFileSync(join(dir, 'meta.json'), JSON.stringify({ version, installedAt: new Date().toISOString() }), 'utf8');
+  return dir;
+}
+
+/**
+ * 「自检通过但真实加载抛错」的 fixture 快照（P3-N1）：
+ * 上游管理器在切换前会用只读 auth 视图实例化一次（verifyUpstreamModule）——第一次实例化成功；
+ * 真正切换后 controller 再加载时（第二次实例化）抛错。用 globalThis 计数区分两次调用
+ * （每个版本各自计数，互不干扰）。
+ */
+function writeLoadFailSnapshot(dataDir, version) {
+  const dir = join(dataDir, 'upstream-snapshots', version);
+  mkdirSync(dir, { recursive: true });
+  const fixture = `// fixture: passes the instantiation self-check, throws on the real load
+const VERSION = ${JSON.stringify(version)};
+const counts = (globalThis.__wbLoadFailCounts ||= {});
+export async function WorkBuddyAuthPlugin() {
+  counts[VERSION] = (counts[VERSION] || 0) + 1;
+  if (counts[VERSION] > 1) throw new Error('boom on real load ' + VERSION);
+  return {
+    config: async (config) => {
+      config.provider ??= {};
+      config.provider.workbuddy = {
+        name: 'Fixture',
+        npm: '@ai-sdk/openai-compatible',
+        api: 'https://copilot.tencent.com/v2',
+        models: { 'glm-5.3': { name: 'GLM-5.3', limit: { context: 1000, output: 100 } } }
+      };
+    },
+    'chat.headers': async () => {},
+    provider: { id: 'workbuddy', models: async (provider) => provider.models },
+    auth: {
+      provider: 'workbuddy',
+      loader: async () => ({}),
+      usage: async () => ({ error: 'not signed in', signIn: 'kept' }),
+      checkin: async () => ({ outcome: 'failed', message: 'not signed in' }),
+      same: () => undefined,
+      methods: [{ type: 'api', label: 'WorkBuddy API key', placeholder: '' }],
+      options: []
+    }
+  };
+}
+export const WorkBuddyAIAuthPlugin = WorkBuddyAuthPlugin;
+`;
+  writeFileSync(join(dir, 'index.mjs'), fixture, 'utf8');
+  writeFileSync(join(dir, 'meta.json'), JSON.stringify({ version, installedAt: new Date().toISOString() }), 'utf8');
+  return dir;
+}
+
 async function withController(fn) {
   const dataDir = await mkdtemp(join(tmpdir(), 'mir-workbuddy-ctl-'));
   const ctx = createFakeCtx();
@@ -314,5 +370,59 @@ test('controller: activating a broken snapshot keeps the previous upstream and a
     await controller.reloadHost();
     assert.equal((await controller.getState()).upstream.active.source, 'vendor');
     assert.equal((await controller.getState()).upstream.active.version, vendorMeta.version);
+  });
+});
+
+test('controller: a snapshot that passes self-check but fails on real load is reported as failure and keeps the previous snapshot (P3-N1)', async () => {
+  await withController(async ({ controller, dataDir }) => {
+    const vendorMeta = JSON.parse(readFileSync(join(root, 'vendor', 'upstream', 'UPSTREAM.json'), 'utf8'));
+    // 上一个可用快照（真实 vendored 上游）
+    const goodVersion = '0.2.190';
+    writeRealSnapshot(dataDir, goodVersion);
+    await controller.upstreamActivate(goodVersion);
+    assert.equal((await controller.getState()).upstream.active.version, goodVersion);
+
+    // 目标快照：自检通过，真实加载抛错
+    writeLoadFailSnapshot(dataDir, '0.2.191');
+    await assert.rejects(
+      () => controller.upstreamActivate('0.2.191'),
+      /activating 0\.2\.191 failed \(kept 0\.2\.190\): .*boom on real load 0\.2\.191/
+    );
+
+    // 面板状态：active 必须还是上一个快照（不是 vendor），模型仍是真实上游的 17 个
+    const state = await controller.getState();
+    assert.equal(state.upstream.active.source, 'snapshot');
+    assert.equal(state.upstream.active.version, goodVersion);
+    assert.ok(state.models.length >= 10, `expected the previous snapshot's models, got ${state.models.length}`);
+    assert.notEqual(state.upstream.active.version, vendorMeta.version);
+    // 运行中的 host 与指针文件都与 active 一致
+    assert.equal(controller.getCurrent().info.version, goodVersion);
+    const pointer = JSON.parse(readFileSync(join(dataDir, 'upstream-active.json'), 'utf8'));
+    assert.equal(pointer.version, goodVersion);
+  });
+});
+
+test('controller: when reverting to the previous snapshot also fails to load, recovery forces the bundled vendor (P3-N1)', async () => {
+  await withController(async ({ controller, dataDir }) => {
+    const vendorMeta = JSON.parse(readFileSync(join(root, 'vendor', 'upstream', 'UPSTREAM.json'), 'utf8'));
+    // 上一个快照与目标快照都是「自检过、真实加载炸」
+    writeLoadFailSnapshot(dataDir, '0.2.192');
+    writeLoadFailSnapshot(dataDir, '0.2.193');
+    // 模拟指针本来停在 0.2.192（上一次运行留下的）
+    writeFileSync(join(dataDir, 'upstream-active.json'), JSON.stringify({ version: '0.2.192' }), 'utf8');
+
+    await assert.rejects(
+      () => controller.upstreamActivate('0.2.193'),
+      /activating 0\.2\.193 failed \(kept vendor\): .*boom on real load 0\.2\.193/
+    );
+
+    // 回退到 0.2.192 也失败 → 强制落回 vendor；指针复位为 null；当前 host 是 vendor
+    const state = await controller.getState();
+    assert.equal(state.upstream.active.source, 'vendor');
+    assert.equal(state.upstream.active.version, vendorMeta.version);
+    assert.ok(state.models.length >= 10);
+    assert.equal(controller.getCurrent().info.version, vendorMeta.version);
+    const pointer = JSON.parse(readFileSync(join(dataDir, 'upstream-active.json'), 'utf8'));
+    assert.equal(pointer.version, null);
   });
 });

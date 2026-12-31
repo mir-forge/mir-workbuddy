@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(import.meta.url), '..', '..');
@@ -40,27 +40,60 @@ function walkIndependent(dir, out = []) {
   return out;
 }
 
-test('npm run check validates each file one by one and reports the count', () => {
+test('npm run check validates each file one by one and reports the full checked file list', () => {
   const { status, stdout, stderr } = run(['--json']);
   assert.equal(status, 0, stderr || stdout);
   const report = JSON.parse(stdout);
   assert.equal(report.ok, true);
   assert.deepEqual(report.failures, []);
 
-  const expected = [];
-  for (const dir of ['src', 'scripts', 'test']) walkIndependent(join(root, dir), expected);
+  const expectedAbs = [];
+  for (const dir of ['src', 'scripts', 'test']) walkIndependent(join(root, dir), expectedAbs);
+  const expected = expectedAbs.map((f) => relative(root, f).split(sep).join('/')).sort();
   assert.ok(expected.length >= 25, `expected a healthy file count, got ${expected.length}`);
-  assert.equal(report.files, expected.length, 'every source file must be counted by the gate');
+
+  // `--json` 必须给出**逐文件清单**（不是只有数量）：数量 + 集合都要与独立遍历一致
+  assert.ok(Array.isArray(report.checked), '--json must include the checked file list');
+  const listed = report.checked.map((c) => c.file);
+  assert.equal(listed.length, expected.length);
+  assert.equal(new Set(listed).size, listed.length, 'no duplicate entries');
+  assert.deepEqual([...listed].sort(), expected, 'the gate must have checked every source file, one by one');
+  assert.equal(report.files, expected.length);
   assert.equal(report.vue, 1);
+  for (const entry of report.checked) {
+    assert.ok(Number.isInteger(entry.units) && entry.units >= 1, `${entry.file} should report its syntax-unit count`);
+  }
   // 语法单元数 ≥ 文件数（.vue 的 <script> 块也是一个单元）
   assert.ok(report.units >= report.files);
 
-  // 逐个文件都在被校验清单里（含最后一个：旧门禁正好会漏掉它）
-  assert.ok(expected.includes(join(root, 'scripts', 'smoke-upstream.mjs')));
-  assert.ok(expected.includes(join(root, 'scripts', 'sync-upstream.mjs')));
-  assert.ok(expected.includes(join(root, 'scripts', 'check.mjs')));
-  assert.ok(expected.includes(join(root, 'src', 'renderer', 'components', 'WorkBuddyPanel.vue')));
-  assert.ok(expected.includes(join(root, 'test', 'upstream.test.mjs')));
+  // 关键文件都在清单里（含排序后的最后一个：旧门禁正好会漏掉它）
+  for (const rel of [
+    'scripts/check.mjs',
+    'scripts/smoke-upstream.mjs',
+    'scripts/sync-upstream.mjs',
+    'src/renderer/components/WorkBuddyPanel.vue',
+    'test/contract.test.mjs',
+    'test/upstream.test.mjs'
+  ]) {
+    assert.ok(listed.includes(rel), `${rel} must be in the checked list`);
+  }
+});
+
+test('relative targets resolve against the repo root, never against the current working directory (nit)', () => {
+  const decoy = mkdtempSync(join(tmpdir(), 'mir-workbuddy-gate-cwd-'));
+  try {
+    // 在别处造一个同名 src/，里面放坏文件：如果门禁按 cwd 解析就会扫到它并报错
+    mkdirSync(join(decoy, 'src', 'shared'), { recursive: true });
+    writeFileSync(join(decoy, 'src', 'shared', 'bad.js'), 'export const broken = (;\n', 'utf8');
+    const res = spawnSync(process.execPath, [checkScript, '--json', 'src/shared'], { encoding: 'utf8', cwd: decoy });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const report = JSON.parse(res.stdout);
+    assert.ok(report.files >= 4);
+    assert.ok(report.checked.every((c) => c.file.startsWith('src/shared/')), 'must have scanned the repo src/shared, not the cwd decoy');
+    assert.ok(report.checked.every((c) => !c.file.includes('bad.js')));
+  } finally {
+    rmSync(decoy, { recursive: true, force: true });
+  }
 });
 
 test('the gate catches a syntax error in the LAST file (regression for `node --check f1 f2 …`)', () => {
@@ -124,14 +157,22 @@ test('check.mjs exports helpers that walk and extract vue scripts', async () => 
   assert.ok(files.every((f) => statSync(f).isFile()));
   // 目录不存在时安全忽略而不是抛错
   assert.deepEqual(mod.collectFiles([join(root, 'no-such-dir-xyz')]), []);
-  mkdirSync(join(root, '.build-tmp'), { recursive: true });
+
+  // 跳过规则在**独立临时目录**里验证（不往仓库根写 .build-tmp，避免与并发跑的 build.mjs 互踩）
+  const isolated = mkdtempSync(join(tmpdir(), 'mir-workbuddy-gate-skip-'));
   try {
-    writeFileSync(join(root, '.build-tmp', 'junk.js'), 'export const x = (;\n', 'utf8');
+    for (const rel of ['node_modules/pkg/index.js', '.build-tmp/junk.js', 'vendor/upstream/index.mjs', 'dist/out.js', 'coverage/x.js', 'src/keep.js']) {
+      mkdirSync(join(isolated, dirname(rel)), { recursive: true });
+      writeFileSync(join(isolated, rel), 'export const x = 1;\n', 'utf8');
+    }
+    const found = mod.collectFiles([isolated]);
+    assert.deepEqual(found, [join(isolated, 'src', 'keep.js')], 'only real source files are collected');
+    // 仓库根扫一遍也不会扫到 build 临时目录 / node_modules / vendored 上游
     const fromRoot = mod.collectFiles([root]);
-    assert.equal(fromRoot.some((f) => f.includes('.build-tmp')), false, 'build tmp must be skipped');
-    assert.equal(fromRoot.some((f) => f.includes('node_modules')), false, 'node_modules must be skipped');
-    assert.equal(fromRoot.some((f) => f.includes('vendor/upstream')), false, 'vendored upstream is not our source');
+    assert.equal(fromRoot.some((f) => f.includes(`${sep}.build-tmp${sep}`)), false);
+    assert.equal(fromRoot.some((f) => f.includes(`${sep}node_modules${sep}`)), false);
+    assert.equal(fromRoot.some((f) => f.includes(`${sep}vendor${sep}`)), false);
   } finally {
-    rmSync(join(root, '.build-tmp'), { recursive: true, force: true });
+    rmSync(isolated, { recursive: true, force: true });
   }
 });

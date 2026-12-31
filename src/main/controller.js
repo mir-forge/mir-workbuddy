@@ -1,0 +1,639 @@
+/**
+ * 插件主进程控制器：把上游（vendored）+ 宿主垫片 + 凭据存储 + 本地网关 + 版本管理
+ * 拼成一块，并给 IPC 层提供「面板状态 / 登录 / 额度 / 签到 / 上游升级」这些动作。
+ *
+ * 安全纪律：
+ *   - `auth.json` 权限 0600，token 绝不出现在日志、面板状态或 IPC 返回值里；
+ *   - 网关只绑 127.0.0.1，POST 必须带本地 apiKey；
+ *   - 上游切换失败时保持旧版本（下载 / 校验 / 实例化任一步失败都会回退）。
+ */
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createWorkBuddyHost } from './shim.js';
+import { authLogLine, createAuthStore, describeAuth, redactLogText } from './authStore.js';
+import { createGateway, generateGatewayKey, isValidGatewayKey } from './gateway.js';
+import { createUpstreamManager } from './upstreamManager.js';
+import { modelsFromProviderConfig } from '../shared/models.js';
+import { SITE_ID } from '../shared/paths.js';
+
+const GATEWAY_FILE = 'gateway.json';
+const OPTION_KEYS = ['free_only', 'hide_dsh', 'cn_flash_estimate', 'ai_flash_estimate'];
+const DEFAULT_OPTIONS = { free_only: false, hide_dsh: true, cn_flash_estimate: false };
+const MODEL_CACHE_TTL_MS = 60 * 1000;
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** 从上游 authorize() 的 success 结果构造要落盘的 auth（过滤掉空字段）。 */
+export function authFromSignIn(result) {
+  const res = result && typeof result === 'object' ? result : {};
+  const out = {
+    type: 'oauth',
+    access: typeof res.access === 'string' ? res.access : '',
+    refresh: typeof res.refresh === 'string' ? res.refresh : '',
+    expires: Number.isFinite(Number(res.expires)) ? Number(res.expires) : 0
+  };
+  if (res.refreshExpiresAt) out.refreshExpiresAt = res.refreshExpiresAt;
+  if (res.tokenType) out.tokenType = res.tokenType;
+  if (res.domain) out.domain = res.domain;
+  if (res.accountId) out.accountId = String(res.accountId);
+  if (res.uid) out.uid = String(res.uid);
+  if (res.enterpriseId) out.enterpriseId = String(res.enterpriseId);
+  if (res.source) out.source = String(res.source);
+  if (res.plan) out.plan = String(res.plan);
+  return out;
+}
+
+export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } = {}) {
+  if (!dataDir || !pluginDir) throw new Error('controller requires dataDir and pluginDir');
+  const log = {
+    info: logger?.info?.bind(logger) ?? (() => {}),
+    warn: logger?.warn?.bind(logger) ?? (() => {}),
+    error: logger?.error?.bind(logger) ?? (() => {})
+  };
+  const kv = {
+    get: (key) => ctx?.store?.get?.(key),
+    set: (key, value) => ctx?.store?.set?.(key, value)
+  };
+
+  const authStore = createAuthStore({ dir: dataDir, logger: log });
+  let options = normalizeOptions(kv.get('options'));
+  let login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+  let loginAbort = null;
+  let latestInfo = null;
+  let modelCache = null;
+  let current = null; // { host, provider, staticModels, staticUnsupported, info }
+  let gateway = null;
+  let gatewayInfo = { port: 0, apiKey: '' };
+  let disposed = false;
+
+  const upstream = createUpstreamManager({
+    pluginDir,
+    dataDir,
+    fetchImpl,
+    verifyModule: (indexFile, version) => verifyUpstreamModule(indexFile, version),
+    logger: log
+  });
+
+  function normalizeOptions(raw) {
+    const base = { ...DEFAULT_OPTIONS };
+    if (raw && typeof raw === 'object') {
+      for (const key of OPTION_KEYS) {
+        if (typeof raw[key] === 'boolean') base[key] = raw[key];
+      }
+    }
+    return base;
+  }
+
+  function setOption(key, value) {
+    if (!OPTION_KEYS.includes(key)) throw new Error(`unknown option: ${key}`);
+    options = { ...options, [key]: Boolean(value) };
+    kv.set('options', options);
+    modelCache = null;
+    return options;
+  }
+
+  // ---- 上游模块加载 --------------------------------------------------------------
+
+  async function buildHost(mod, store) {
+    const host = await createWorkBuddyHost({
+      mod,
+      siteId: SITE_ID,
+      authStore: store,
+      getOptions: () => options,
+      logger: log
+    });
+    const provider = await host.readProviderConfig();
+    const { models, unsupported } = modelsFromProviderConfig(provider);
+    if (!models.length) throw new Error('upstream config() produced no OpenAI-compatible models');
+    return { host, provider, models, unsupported };
+  }
+
+  /** 只读 auth 视图：实例化自检期间绝不允许写 auth.json。 */
+  const readOnlyAuth = {
+    getAuth: () => authStore.getAuth(),
+    setAuth: () => {
+      throw new Error('auth store is read-only during upstream verification');
+    }
+  };
+
+  /** 给上游管理器用的实例化自检（不碰当前激活状态）。 */
+  async function verifyUpstreamModule(indexFile, version) {
+    const mod = await upstream.importUpstream(indexFile, version);
+    const built = await buildHost(mod, readOnlyAuth);
+    return { models: built.models.length, unsupported: built.unsupported.length };
+  }
+
+  async function reloadHost() {
+    const info = upstream.resolveActive();
+    if (!existsSync(info.indexFile)) throw new Error(`upstream index.mjs not found: ${info.indexFile}`);
+    const mod = await upstream.importUpstream(info.indexFile, info.version);
+    const built = await buildHost(mod, authStore);
+    current = {
+      info,
+      host: built.host,
+      provider: built.provider,
+      staticModels: built.models,
+      staticUnsupported: built.unsupported
+    };
+    modelCache = null;
+    log.info(
+      `[mir-workbuddy] upstream ${info.version} loaded (${info.source}), ${built.models.length} compatible model(s), ${built.unsupported.length} unsupported`
+    );
+    return current;
+  }
+
+  function requireCurrent() {
+    if (!current) throw new Error('WorkBuddy upstream is not loaded yet');
+    return current;
+  }
+
+  // ---- 模型表 -------------------------------------------------------------------
+
+  /**
+   * 列出模型：config 钩子的静态表 + （已登录时）provider.models 的实时表。
+   * @returns {Promise<{models:object[], unsupported:object[], live:boolean, liveError:string|null}>}
+   */
+  async function listModels({ live = false, force = false } = {}) {
+    const cur = requireCurrent();
+    const auth = authStore.getAuth();
+    const cacheKey = `${cur.info.version}|${auth ? authLogLine(auth) : 'signed-out'}|${JSON.stringify(options)}`;
+    if (!force && modelCache && modelCache.key === cacheKey && Date.now() - modelCache.at < MODEL_CACHE_TTL_MS) {
+      return { ...modelCache.value, cached: true };
+    }
+
+    let models = cur.staticModels;
+    let unsupported = cur.staticUnsupported;
+    let liveError = null;
+    let usedLive = false;
+
+    if (live && auth) {
+      try {
+        const table = await cur.host.hooks.provider.models(cur.provider, { auth });
+        if (table && typeof table === 'object' && !Array.isArray(table)) {
+          const normalized = modelsFromProviderConfig({
+            ...cur.provider,
+            models: table
+          });
+          // 实时表可能是空表（账号无可用模型）→ 保留静态表兜底
+          if (normalized.models.length + normalized.unsupported.length > 0) {
+            models = normalized.models;
+            unsupported = normalized.unsupported;
+            usedLive = true;
+          }
+        }
+      } catch (err) {
+        liveError = redactLogText(err?.message || String(err));
+        log.warn(`[mir-workbuddy] live model list failed: ${liveError}`);
+      }
+    }
+
+    const value = { models, unsupported, live: usedLive, liveError };
+    modelCache = { key: cacheKey, at: Date.now(), value };
+    return value;
+  }
+
+  function selectedModelIds(models = current?.staticModels ?? []) {
+    const stored = kv.get('selectedModels');
+    const known = new Set(models.map((m) => m.id).concat((current?.staticModels ?? []).map((m) => m.id)));
+    if (Array.isArray(stored)) {
+      const picked = stored.filter((id) => typeof id === 'string' && known.has(id));
+      return picked;
+    }
+    // 缺省全选（语音类已被 models.js 排除）
+    return (current?.staticModels ?? []).map((m) => m.id);
+  }
+
+  function setSelectedModelIds(ids) {
+    const list = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id.trim()) : [];
+    kv.set('selectedModels', [...new Set(list)]);
+    return list;
+  }
+
+  // ---- 登录 ---------------------------------------------------------------------
+
+  function emit(event, payload) {
+    if (disposed) return;
+    try {
+      ctx?.ipc?.send?.(event, payload);
+    } catch {
+      // renderer may be gone
+    }
+  }
+
+  function pushLogin() {
+    emit('workbuddy:login', { ...login });
+  }
+
+  async function pushChanged() {
+    try {
+      emit('workbuddy:changed', await getState());
+    } catch (err) {
+      log.warn(`[mir-workbuddy] state push failed: ${redactLogText(err?.message || err)}`);
+    }
+  }
+
+  function listMethods() {
+    const methods = requireCurrent().host.hooks.auth?.methods;
+    if (!Array.isArray(methods)) return [];
+    return methods.map((m, index) => ({
+      index,
+      type: m.type === 'api' ? 'api' : 'oauth',
+      label: String(m.label || `method ${index}`),
+      placeholder: m.placeholder ? String(m.placeholder) : '',
+      prompts: Array.isArray(m.prompts)
+        ? m.prompts.map((p) => ({
+            key: String(p.key || ''),
+            type: String(p.type || 'text'),
+            message: String(p.message || p.key || ''),
+            placeholder: p.placeholder ? String(p.placeholder) : ''
+          }))
+        : []
+    }));
+  }
+
+  async function openExternal(url) {
+    if (!url) return;
+    try {
+      if (ctx?.shell?.openExternal) {
+        await ctx.shell.openExternal(url);
+        return;
+      }
+    } catch (err) {
+      log.warn(`[mir-workbuddy] openExternal failed: ${redactLogText(err?.message || err)}`);
+    }
+    try {
+      await ctx?.authWindow?.open?.({ url, title: 'WorkBuddy 登录' });
+    } catch (err) {
+      log.warn(`[mir-workbuddy] authWindow fallback failed: ${redactLogText(err?.message || err)}`);
+    }
+  }
+
+  /**
+   * 浏览器 OAuth / 桌面端签入（上游 `authorize()` 驱动）。
+   * 立刻返回（url / instructions），`callback()` 在后台等待并落盘 auth。
+   */
+  async function startLogin({ index, inputs } = {}) {
+    const cur = requireCurrent();
+    if (login.pending) throw new Error('a WorkBuddy sign-in is already in progress');
+    const methods = cur.host.hooks.auth.methods;
+    const method = methods?.[index];
+    if (!method) throw new Error(`unknown login method index: ${index}`);
+    if (method.type === 'api') throw new Error('this is an API-key method; use workbuddy:login:api');
+
+    let handle;
+    try {
+      handle = await method.authorize(inputs && typeof inputs === 'object' ? inputs : undefined);
+    } catch (err) {
+      throw new Error(redactLogText(err?.message || String(err)));
+    }
+    if (!handle || typeof handle.callback !== 'function') {
+      throw new Error('upstream authorize() returned no callback');
+    }
+
+    login = {
+      pending: true,
+      url: handle.url || '',
+      instructions: handle.instructions || '',
+      error: '',
+      methodIndex: index
+    };
+    pushLogin();
+    if (handle.url) void openExternal(handle.url);
+
+    const ac = new AbortController();
+    loginAbort = ac;
+    const run = async () => {
+      try {
+        const res = await handle.callback(undefined, { signal: ac.signal });
+        if (res && res.type === 'success') {
+          const next = authFromSignIn(res);
+          const prev = authStore.getAuth();
+          let sameAccount = false;
+          try {
+            sameAccount = cur.host.hooks.auth.same?.(prev, next) === true;
+          } catch {
+            sameAccount = false;
+          }
+          authStore.setAuth(next);
+          login = { pending: false, url: '', instructions: '', error: '', methodIndex: null, sameAccount };
+          modelCache = null;
+          log.info(`[mir-workbuddy] signed in: ${authLogLine(authStore.getAuth())}`);
+        } else {
+          login = {
+            pending: false,
+            url: '',
+            instructions: '',
+            error: redactLogText(res?.error || 'sign-in failed'),
+            methodIndex: null
+          };
+        }
+      } catch (err) {
+        login = {
+          pending: false,
+          url: '',
+          instructions: '',
+          error: redactLogText(err?.message || String(err)),
+          methodIndex: null
+        };
+      } finally {
+        loginAbort = null;
+        pushLogin();
+        await pushChanged();
+      }
+    };
+    void run();
+
+    return { started: true, url: login.url, instructions: login.instructions, pending: true };
+  }
+
+  function cancelLogin() {
+    try {
+      loginAbort?.abort();
+    } catch {
+      // ignore
+    }
+    login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+    pushLogin();
+    return { cancelled: true };
+  }
+
+  /** 重新打开当前挂起的登录页（浏览器被误关时用）。 */
+  async function reopenLogin() {
+    if (!login.pending || !login.url) return { opened: false };
+    await openExternal(login.url);
+    return { opened: true };
+  }
+
+  function loginApiKey(key) {
+    const value = String(key ?? '').trim();
+    if (!value) throw new Error('API key is empty');
+    authStore.setAuth({ type: 'api', key: value, accountId: 'API Key' });
+    login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+    modelCache = null;
+    log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(authStore.getAuth())}`);
+    return { ok: true, signedIn: true };
+  }
+
+  function logout() {
+    try {
+      loginAbort?.abort();
+    } catch {
+      // ignore
+    }
+    loginAbort = null;
+    login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+    authStore.clear();
+    modelCache = null;
+    log.info('[mir-workbuddy] signed out');
+    return { ok: true, signedIn: false };
+  }
+
+  // ---- 额度 / 签到 --------------------------------------------------------------
+
+  async function getUsage() {
+    const cur = requireCurrent();
+    const hooks = cur.host.hooks;
+    if (typeof hooks.auth.usage !== 'function') return { error: 'upstream has no usage hook', signIn: 'kept' };
+    const auth = authStore.getAuth();
+    if (!auth) return { error: 'not signed in', signIn: 'kept' };
+    try {
+      return await hooks.auth.usage(cur.host.getAuth, cur.provider, { timed: false });
+    } catch (err) {
+      return { error: redactLogText(err?.message || String(err)), signIn: 'kept' };
+    }
+  }
+
+  async function checkin() {
+    const cur = requireCurrent();
+    const hooks = cur.host.hooks;
+    if (typeof hooks.auth.checkin !== 'function') return { outcome: 'failed', message: 'upstream has no checkin hook' };
+    try {
+      return await hooks.auth.checkin(cur.host.getAuth);
+    } catch (err) {
+      return { outcome: 'failed', message: redactLogText(err?.message || String(err)) };
+    }
+  }
+
+  // ---- 上游升级 -----------------------------------------------------------------
+
+  async function upstreamCheck() {
+    const res = await upstream.checkLatest();
+    latestInfo = res;
+    return res;
+  }
+
+  async function upstreamInstall(version) {
+    const res = await upstream.install(version);
+    try {
+      await reloadHost();
+    } catch (err) {
+      const revertTo = res.previous?.source === 'snapshot' ? res.previous.version : 'vendor';
+      try {
+        await upstream.activate(revertTo);
+        await reloadHost();
+      } catch (revertErr) {
+        log.warn(`[mir-workbuddy] revert after failed reload also failed: ${redactLogText(revertErr?.message || revertErr)}`);
+      }
+      throw new Error(`installed ${res.version} but activating it failed (kept ${res.previous?.version || 'previous'}): ${err?.message || err}`);
+    }
+    latestInfo = null;
+    await pushChanged();
+    return res;
+  }
+
+  async function upstreamActivate(version) {
+    const res = await upstream.activate(version);
+    try {
+      await reloadHost();
+    } catch (err) {
+      const revertTo = res.previous?.source === 'snapshot' ? res.previous.version : 'vendor';
+      try {
+        await upstream.activate(revertTo);
+        await reloadHost();
+      } catch {
+        // ignore
+      }
+      throw new Error(`activating ${res.version} failed (kept previous): ${err?.message || err}`);
+    }
+    latestInfo = null;
+    await pushChanged();
+    return res;
+  }
+
+  function upstreamRemove(version) {
+    return upstream.removeSnapshot(version);
+  }
+
+  // ---- 网关 ---------------------------------------------------------------------
+
+  function readGatewayFile() {
+    const raw = readJson(join(dataDir, GATEWAY_FILE));
+    const port = Number.isInteger(raw?.port) && raw.port > 0 && raw.port < 65536 ? raw.port : 0;
+    const apiKey = isValidGatewayKey(raw?.apiKey) ? raw.apiKey : '';
+    return { port, apiKey };
+  }
+
+  function writeGatewayFile(info) {
+    mkdirSync(dataDir, { recursive: true });
+    const file = join(dataDir, GATEWAY_FILE);
+    const tmp = `${file}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify({ ...info, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
+    renameSync(tmp, file);
+  }
+
+  async function startGateway() {
+    const saved = readGatewayFile();
+    const apiKey = saved.apiKey || generateGatewayKey();
+    gateway = createGateway({
+      getHost: () => (current ? { hooks: current.host.hooks, getAuth: current.host.getAuth, siteId: current.host.siteId } : null),
+      listModels: (opts) => listModels(opts),
+      logger: log,
+      apiKey
+    });
+    const started = await gateway.start(saved.port);
+    gatewayInfo = { port: started.port, apiKey };
+    if (started.port !== saved.port || saved.apiKey !== apiKey) {
+      writeGatewayFile({ port: started.port, apiKey });
+      log.info(`[mir-workbuddy] gateway port ${started.port}${saved.port && !started.reused ? ` (previous ${saved.port} was busy)` : ''}`);
+    }
+    return gatewayInfo;
+  }
+
+  async function stopGateway() {
+    try {
+      await gateway?.stop();
+    } catch {
+      // ignore
+    }
+    gateway = null;
+  }
+
+  function getGatewayInfo() {
+    const info = gateway?.getInfo?.() || { running: false, port: gatewayInfo.port, apiBase: '', apiKey: gatewayInfo.apiKey };
+    return {
+      running: Boolean(info.running),
+      port: info.port || 0,
+      apiBase: info.apiBase || (gatewayInfo.port ? `http://127.0.0.1:${gatewayInfo.port}/v1` : ''),
+      apiKey: gatewayInfo.apiKey
+    };
+  }
+
+  // ---- 面板状态 -----------------------------------------------------------------
+
+  async function getState() {
+    const cur = current;
+    const auth = authStore.getAuth();
+    let listed = { models: [], unsupported: [], live: false, liveError: null };
+    if (cur) {
+      try {
+        listed = await listModels({ live: true });
+      } catch (err) {
+        listed = { models: cur.staticModels, unsupported: cur.staticUnsupported, live: false, liveError: String(err?.message || err) };
+      }
+    }
+    const selected = selectedModelIds(listed.models);
+    const injectedRaw = kv.get('injected');
+    const injected =
+      injectedRaw && typeof injectedRaw === 'object' && Array.isArray(injectedRaw.modelIds)
+        ? { apiBase: String(injectedRaw.apiBase || ''), modelIds: injectedRaw.modelIds, updatedAt: injectedRaw.updatedAt || null }
+        : null;
+
+    return {
+      site: SITE_ID,
+      signedIn: Boolean(auth),
+      auth: describeAuth(auth),
+      login: { ...login },
+      methods: cur ? listMethods() : [],
+      options,
+      optionDefs: cur
+        ? (cur.host.hooks.auth.options || []).map((o) => ({
+            key: String(o.key),
+            label: String(o.label || o.key),
+            description: String(o.description || ''),
+            default: o.default === true
+          }))
+        : [],
+      models: listed.models,
+      unsupportedModels: listed.unsupported,
+      live: Boolean(listed.live),
+      liveError: listed.liveError || null,
+      selected,
+      gateway: getGatewayInfo(),
+      injected,
+      upstream: upstream.summary(),
+      latest: latestInfo,
+      error: cur ? null : 'upstream not loaded'
+    };
+  }
+
+  function recordInjected(payload) {
+    const apiBase = String(payload?.apiBase || '');
+    const modelIds = Array.isArray(payload?.modelIds) ? payload.modelIds.filter((v) => typeof v === 'string') : [];
+    kv.set('injected', { apiBase, modelIds, updatedAt: new Date().toISOString() });
+    return { apiBase, modelIds };
+  }
+
+  // ---- 生命周期 -----------------------------------------------------------------
+
+  async function init() {
+    mkdirSync(dataDir, { recursive: true });
+    authStore.load();
+    log.info(`[mir-workbuddy] auth: ${authLogLine(authStore.getAuth())}`);
+    await reloadHost();
+    await startGateway();
+    // 预先读一次实时模型表（失败不影响启动）
+    listModels({ live: true })
+      .then((info) => {
+        if (info.liveError) log.warn(`[mir-workbuddy] initial model list (live) failed: ${info.liveError}`);
+      })
+      .catch(() => {});
+    return { dataDir, port: gatewayInfo.port };
+  }
+
+  async function dispose() {
+    disposed = true;
+    try {
+      loginAbort?.abort();
+    } catch {
+      // ignore
+    }
+    await stopGateway();
+  }
+
+  return {
+    init,
+    dispose,
+    authStore,
+    upstream,
+    getState,
+    listModels,
+    selectedModelIds,
+    setSelectedModelIds,
+    listMethods,
+    startLogin,
+    cancelLogin,
+    reopenLogin,
+    loginApiKey,
+    logout,
+    getUsage,
+    checkin,
+    setOption,
+    upstreamCheck,
+    upstreamInstall,
+    upstreamActivate,
+    upstreamRemove,
+    recordInjected,
+    getGatewayInfo,
+    pushChanged,
+    pushLogin,
+    reloadHost,
+    getCurrent: () => current
+  };
+}

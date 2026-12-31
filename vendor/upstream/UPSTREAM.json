@@ -1,0 +1,14 @@
+{
+  "name": "@magpie-community/opencode-workbuddy-auth",
+  "version": "0.2.104",
+  "license": "MIT",
+  "repository": "https://github.com/magpie-community/plugins",
+  "directory": "packages/workbuddy",
+  "tarball": "https://registry.npmjs.org/@magpie-community/opencode-workbuddy-auth/-/opencode-workbuddy-auth-0.2.104.tgz",
+  "integrity": "sha512-V3TkUeCP8L/fA2rKObbaP5lafudzOPI25wNEq/dnzOIQBoTmPYSNrPmoa/TxWsl9yrRZGY8/Jc9j6sdtb+CkGA==",
+  "sha256": "0ac5aeccb4238affe2017c7179ed2d36007eb20bdcc7a63994b5e46a510690a0",
+  "sha512": "99348e454692bf0e3d57587861fea2246bd5bdd1774d859d34d66ceaf1225e5129c7331449f87c5fcb2cf7e154f8a1e3a2cdfe3d1b6cd842cbc80214e291fc23",
+  "lines": 9217,
+  "bytes": 448748,
+  "fetchedAt": "2026-12-31T15:28:25.967Z"
+}

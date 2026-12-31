@@ -1,0 +1,11 @@
+node_modules/
+.DS_Store
+*.log
+coverage/
+tmp/
+dist/
+main.js
+main.js.map
+main-main.js
+main-main.js.map
+mir.css

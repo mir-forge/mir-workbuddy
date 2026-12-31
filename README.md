@@ -1,0 +1,199 @@
+# mir-workbuddy — WorkBuddy 大模型接入（MIR 插件）
+
+> ⚠️ **非官方第三方客户端 · 风险声明**
+> 本插件基于开源项目 [`magpie-community/plugins`](https://github.com/magpie-community/plugins)（`packages/workbuddy`，npm `@magpie-community/opencode-workbuddy-auth`，**MIT**）复用其客户端实现，**与腾讯 / WorkBuddy / CodeBuddy 官方无关**。
+> 它通过模拟 WorkBuddy 官方客户端的行为接入账号（伪装客户端 User-Agent / header、改写 system prompt 等），**可能违反服务方条款，存在账号被限流或封禁的风险**；
+> **仅供个人学习研究使用，风险自负**；请优先使用官方 API Key。使用本插件即表示你理解并自担上述风险。
+
+---
+
+## 它做什么
+
+把 WorkBuddy（腾讯 CodeBuddy 系：国内站 `copilot.tencent.com`）的模型接到 **MIR Harness**，让用户在 MIR 的「设置 → 模型」里直接选用：
+
+```
+MIR 插件主进程（Electron 主进程内）
+ ├─ 加载 vendor/upstream/index.mjs（上游原文件，零改动）
+ ├─ 宿主垫片：client.auth.set/lock、app.log、magpie.option、getAuth（最小 magpie/OpenCode 宿主面）
+ ├─ 起本地 OpenAI 兼容网关 http://127.0.0.1:<port>/v1（只绑回环）
+ │    GET  /v1/models            → 当前可用的 OpenAI 兼容模型（/v2 端点）
+ │    POST /v1/chat/completions  → 交给上游 auth.loader(getAuth).fetch 转发（签名 / 伪装 / gzip / 401 续签 / 重试都在上游里）
+ │    只暴露 OpenAI 兼容模型（api.url 以 /v2 结尾）；Claude 系走 Anthropic /v1/messages → 暂不支持
+ └─ 侧栏面板（WorkBuddy）：登录 / 模型勾选 / 一键接入 MIR / 额度与签到 / 上游版本跟进与回滚
+```
+
+- 登录方式：**浏览器 OAuth**、**桌面端签入**、**API Key**、**企业版（带登录域名）**（上游 `auth.methods` 四种）。
+- 凭据只存在 `<MIR userData>/plugin-data/mir-workbuddy/auth.json`，文件权限 **0600**；`refresh` token（rotating、一次性）不进日志、不进面板、不进任何导出。
+- 「一键接入」把选中的模型**合并**写进 MIR Harness 配置（`~/.mir-harness/config.json`，经 `window.electronAPI.acpGetHarnessConfig / acpSetHarnessConfig`，保留你已有的 provider / 模型），注入条目的 id 带 `workbuddy/` 前缀、apiKey 带固定标记 `mir-workbuddy-gateway-…`，端口变了会自动改写。
+
+---
+
+## 安装（MIR 插件）
+
+开发期（本地目录安装）：
+
+1. 构建（若仓库里没有 `main.js` / `main-main.js` / `mir.css`，MIR 安装时也会自动 `npm install && npm run build`）：
+   ```bash
+   npm install
+   npm run build
+   ```
+2. MIR → 插件管理 → 「从本地目录安装」→ 选本仓库目录；或把本仓库推到 `github.com/mir-forge/mir-workbuddy` 后走插件市场 / 「从 Git 仓库安装」。
+3. 启用插件后，左侧栏出现 **WorkBuddy** 面板。
+
+> 运行环境：MIR ≥ 0.3.33（其实只用到 `ctx.panels.registerGlobal` 与 preload 的 `acpGetHarnessConfig / acpSetHarnessConfig`）；插件主进程跑在 Electron 主进程（Node 22），**零运行时 npm 依赖**（上游 `index.mjs` 只用 `node:crypto/fs/os/path/zlib`）。
+
+---
+
+## 从 0 到可用（装完插件后的完整步骤）
+
+### 1）登录 WorkBuddy
+
+打开左侧栏 **WorkBuddy** 面板 → 「连接」区 → 四选一：
+
+| 方式 | 做法 | 说明 |
+|---|---|---|
+| **浏览器登录** | 点「浏览器登录」→ MIR 打开系统默认浏览器到 WorkBuddy 登录页 → 在浏览器里完成登录 | 面板轮询等待（最长 5 分钟），完成后自动落盘 auth；中途关掉浏览器可点「重新打开登录页」 |
+| **桌面端签入** | 点「桌面端签入」 | 用本机 WorkBuddy 桌面端已登录的账号（只读桌面端签入文件，不复制 token）。**未安装桌面端、或桌面端 5.6+ 加密保存 token → 会提示改用浏览器登录** |
+| **API Key** | 在输入框粘贴 key（在 `https://www.workbuddy.cn/profile/keys` 生成）→ 点「保存 Key」 | 最稳、最合规；但 API Key 账号读不到额度、也不能签到 |
+| **企业版** | 填企业版登录域名（如 `acme.sso.copilot.tencent.com`）→ 点「企业版登录」 | 走与浏览器登录相同的 OAuth 流程，登录地址换到企业域名 |
+
+登录成功后面板显示「已登录 · 账号标识 · 登录方式 · 过期时间（如有）」，可随时「登出」（清除 `auth.json`）。
+
+### 2）勾选模型 & 一键接入 MIR
+
+1. 「模型」区会列出账号可用的模型（已登录时优先用账号的实时模型表 `provider.models`，失败回落上游内置表；可通过「刷新模型」手动刷新）。默认全选，按需勾掉不要的。
+2. 「接入 MIR」区点 **「一键接入 MIR Harness」**（可先在旁边下拉里选「同时设为默认模型」）。
+3. 面板提示「已接入 N 个模型（workbuddy/*），到 设置 → 模型 里可见」。
+4. 打开 **MIR → 设置 → AI 智能体 → 模型与接口**，在模型下拉里就能看到 `WorkBuddy · DeepSeek-V4.1-Flash (workbuddy/deepseek-v4.1-flash)` 之类的条目，选中即可用；已开的会话无需重启（`acpSetHarnessConfig` 会触发会话配置热刷）。
+5. 想撤销：面板里点「取消接入（移除 workbuddy/* 模型）」——只会移除本插件注入的条目，你自己的模型不动。
+
+> **Claude 系模型为什么不在列表里**：WorkBuddy 的 Claude 模型只在 Anthropic Messages 协议（`/v1/messages`）上服务，而 MIR Harness 写死了 `api: 'openai-completions'`（只会发 `/chat/completions`）。面板里 Claude 模型会显示为「暂不支持」（灰色）；其余模型（deepseek-v4.1-flash / glm-5.3 / kimi-k3.1-pro / minimax-m3 等，含免费额度）都可用。语音类模型（TTS / 转写）不是 chat 模型，也不列入。
+
+### 3）额度与签到
+
+- 「额度」区点 **「查额度」** → 调上游 `auth.usage`，显示套餐与各额度窗口（`已用 / 总额`、重置时间、预计用尽时间）。
+- 点 **「每日签到」** → 调上游 `auth.checkin`，返回「签到成功 / 今日已签到 / 不可签到（原因）/ 失败（原因）」。
+- API Key 账号上游会回「credits unknown with an API key」/「check-in needs a signed-in account」——这是预期行为，面板会原样显示。
+
+### 4）选装：前置开关
+
+「连接」区的 3 个上游开关（`auth.options`）：
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| 仅免费模型 (`free_only`) | 关 | 只列免费模型，付费模型的请求在发出去之前就被上游拒绝（不消耗积分） |
+| 隐去 DeepSeek Harness 的名字 (`hide_dsh`) | 开 | 把发给 WorkBuddy 的 prompt 里 DeepSeek Harness 的名字抹掉 |
+| deepseek-v4.1-flash 免费窗口估算 (`cn_flash_estimate`) | 关 | 从本机 magpie 台账估算免费额度窗口（需本机有 `~/.config/magpie/usage.jsonl`） |
+
+---
+
+## 上游跟进升级（本项目硬要求）
+
+上游发布节奏很快（3 个月 149 个版本、一天 3~5 个），我们把「跟进」做成三层：
+
+### 1. 仓库内置的 vendored 版本（锁版本）
+
+```
+vendor/upstream/
+  index.mjs        上游原文件（整文件拷贝，零改动）
+  package.json     上游 package.json（版本 / 许可）
+  UPSTREAM.json    name / version / tarball / integrity(sha512) / sha256 / sha512 / lines / bytes / fetchedAt
+  LICENSE          上游仓库根 LICENSE（MIT，Copyright (c) 2026 magpie-community contributors）
+```
+
+> npm tarball 里**不含 LICENSE**，所以我们必须自己把上游仓库根的 MIT 原文放进 `vendor/upstream/LICENSE`，并在 `NOTICE.md` 里署名（见下）。
+
+### 2. 开发期同步脚本（`npm run sync-upstream`）
+
+```bash
+npm run sync-upstream                       # 升到 npm latest
+npm run sync-upstream -- --version 0.2.104  # 指定版本
+npm run sync-upstream -- --check            # 只检查是否有新版本（不进 CI 门禁也可）
+npm run sync-upstream -- --force            # 版本相同也重写 vendor
+# 内网 / 需要代理时（Node ≥22 的 fetch 认 HTTPS_PROXY）：
+HTTPS_PROXY=http://127.0.0.1:7899 npm run sync-upstream
+```
+
+脚本做的事（`scripts/sync-upstream.mjs`）：
+1. 读 registry metadata：`https://registry.npmjs.org/@magpie-community%2Fopencode-workbuddy-auth/latest`，失败回退 `https://registry.npmmirror.com/...`；
+2. 比版本（semver），决定是否升级；
+3. 下载 tarball → **校验 `dist.integrity`（sha512）** → 解包 `index.mjs` / `package.json`（内置极简 tar.gz 解析，无第三方依赖）；
+4. 覆盖 `vendor/upstream/` 并更新 `UPSTREAM.json`（含 sha256 / sha512 / 行数 / 字节数 / fetchedAt）；缺 LICENSE 时自动从上游仓库根补回；
+5. 跑**冒烟自检** `scripts/smoke-upstream.mjs`（shim 实例化 → 断言导出两个插件函数、hook 集合完整、`config()` 产出模型、未登录 `loader()` 返回 `{}`）；
+6. 打印新旧版本与行数差异（如 `0.2.103 → 0.2.104 · index.mjs 9191 → 9217 行（+26）`）；**任一步失败自动回滚 vendor 到同步前**并退出非 0。
+
+跟进流程：`npm run sync-upstream` → 看 diff / 跑 `npm test` → 升 `plugin.json`/`package.json` 小版本 → commit。
+
+### 3. 用户侧运行时升级（面板按钮，无需等插件新版）
+
+面板「上游版本」区：
+
+- **检查更新** → 读 npm latest，与当前激活版本、vendor 版本比较；
+- **升级到 x.y.z** → 主进程下载 tarball → 校验 sha512 → 写快照 `<dataDir>/upstream-snapshots/<version>/{index.mjs,package.json,meta.json}` → **实例化自检**（hooks 齐全 + `config()` 产出模型）→ 原子切换激活指针 → 重载上游模块（`?v=<version>&t=<ts>` 绕过 ESM 缓存）；
+- **已下载快照列表** → 每个快照可「启用」/「删除」，也可「回到内置版」= 回滚；
+- **失败保护**：下载 / 校验 / 实例化 / 重载任一步失败 → 保持旧版本、快照不落盘（临时目录清理）、错误原文显示在面板。
+
+> 说明：运行时升级默认是**手动点按钮**（不自动拉最新），因为「把 npm 最新代码直接塞进主进程执行」需要用户明确知情；每次切换都先跑实例化自检。
+
+---
+
+## 数据与隐私
+
+| 路径 | 内容 | 权限 / 备注 |
+|---|---|---|
+| `<MIR userData>/plugin-data/mir-workbuddy/auth.json` | WorkBuddy 登录凭据（oauth / desktop 标记 / api key） | **0600**；绝不进日志、面板、导出 |
+| `<MIR userData>/plugin-data/mir-workbuddy/gateway.json` | 本地网关端口 + 本地访问令牌 `mir-workbuddy-gateway-<hex>` | 仅本机；令牌同时写进 Harness 配置的模型 `apiKey` 里 |
+| `<MIR userData>/plugin-data/mir-workbuddy/upstream-active.json` | 当前激活的上游快照版本 | 缺省 = vendor 内置版 |
+| `<MIR userData>/plugin-data/mir-workbuddy/upstream-snapshots/<ver>/` | 运行时下载的上游快照 | 可删除 |
+| MIR `ctx.store`（插件 kv） | `options` / `selectedModels` / `injected` | 小状态 |
+
+- 网关**只绑 `127.0.0.1`**，并校验 `socket.remoteAddress` 必须是回环；`POST /v1/chat/completions` 必须带本地 `apiKey`。
+- 日志脱敏：`authLogLine()` 只输出 `type/source/accountId(头尾)/fp(sha256 前 8 位)`；`redactLogText()` 会把 JWT / Bearer / `sk-…` 串换成 `***`；上游 `client.app.log` 也经同一层脱敏。
+- 上游自身会在 `$XDG_DATA_HOME/opencode-workbuddy-auth/state.json`（macOS 默认 `~/.local/share/...`）写一份脱敏状态（被拒过的 system prompt 摘要、离线模型、会话 id 的 salt），只读桌面端签入文件，不改任何 WorkBuddy 客户端文件。
+
+---
+
+## 开发与门禁
+
+```bash
+npm run check          # node --check 全部源码（语法门禁）
+npm test               # node --test test/*.test.mjs（全部离线，不依赖真实网络 / 真实账号）
+npm run build          # vite 打渲染层 main.js + mir.css；esbuild 打 main-main.js
+npm run smoke:upstream # 用 shim 实例化 vendor 上游并打印模型数
+npm run sync-upstream  # 跟进上游（见上）
+```
+
+构建产物 `main.js` / `mir.css` / `main-main.js` 与 `node_modules/` 不进 git（与 `mir-adblock` 等插件一致），MIR 安装时自动 `npm install && npm run build`。
+
+### 测试清单（`test/`）
+
+| 文件 | 覆盖 |
+|---|---|
+| `test/shim.test.mjs` | shim 实例化上游 → hook 集合完整、`config()` 产出模型、`chat.headers`、未登录 `loader() === {}`、`client.auth.set/lock` 落盘、日志不泄漏 token、`validateHooks` 拒绝契约变更 |
+| `test/models.test.mjs` | 只放行 OpenAI 兼容（`/v2`）模型；Claude（`/v1`）被排除并标记 `reason:'claude'`；语音模型标记 `speech`；用真实 vendor 上游校验全部模型 |
+| `test/authStore.test.mjs` | `auth.json` 0600 写入 / 读回 / 清除；api / desktop 形状；日志与面板描述不含 token |
+| `test/gateway.test.mjs` | `/v1/models`；`/v1/chat/completions` 流式**逐块透传**（用「门闩」流证明不是整包缓冲）；非流式聚合；错 key / 未知模型 / Claude / 未登录 / 上游非 2xx 透传；非回环拒绝；`aggregateSse` |
+| `test/upstream.test.mjs` | semver 比较与升级决策；registry 元数据解析；sha512 / sha256 integrity 校验与篡改检测；tar.gz 解包；`UPSTREAM.json` 字段 |
+| `test/snapshot.test.mjs` | 快照激活 / 回滚到 vendor / 切旧版本；损坏快照被拒且保留旧版本；删除保护；`checkLatest`；`install`（下载 + 校验 + 冒烟 + 切换）与 integrity 失败 / tarball 失败 / 冒烟失败时保持旧版本；ESM 缓存按版本失效 |
+| `test/controller.test.mjs` | 控制器启动（上游加载 / 网关回环 / 模型 17 个 / 状态不含 token）；API Key 登录 0600；登出；选项与勾选持久化；额度 / 签到未登录文案；端口复用与端口被占换新端口并落盘 |
+| `test/harnessMerge.test.mjs` | Harness 配置合并：保留用户模型、替换本插件条目、端口漂移改写、取消接入 |
+
+---
+
+## 审计过的上游行为（如实告知）
+
+上游 `index.mjs` 里的这些行为不是我们加的，但会在你用本插件时生效（详见 `NOTICE.md` 与上游 README）：
+
+- 伪装 WorkBuddy 官方客户端（`User-Agent: WorkBuddy/5.13.2 …`、`X-IDE-*` 等 header、gzip body）；
+- 对 WorkBuddy 的 system prompt 拒绝（11128 unapproved channel）做改写 / 搬移 / 加逗号重试，隐去 DeepSeek Harness 的名字；
+- 读取本机 WorkBuddy 桌面端的签入文件（只读）、代签到（checkin）、AI 站 `/v2/report` 遥测上报；
+- 关闭 `cn_flash_estimate` 时不会读本机 magpie 台账。
+
+我们**没有**修改上游代码（`vendor/upstream/index.mjs` 是原文件精确拷贝，sha256 记录在 `UPSTREAM.json`）。
+
+---
+
+## 许可
+
+- 本插件自身：MIT（见 `LICENSE`）。
+- 上游 `@magpie-community/opencode-workbuddy-auth`：MIT，`Copyright (c) 2026 magpie-community contributors`，原文见 `vendor/upstream/LICENSE`，归属与再分发说明见 `NOTICE.md`。

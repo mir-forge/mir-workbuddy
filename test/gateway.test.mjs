@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createGateway, aggregateSse, isLoopbackAddress, GATEWAY_KEY_PREFIX, generateGatewayKey } from '../src/main/gateway.js';
+import {
+  createGateway,
+  aggregateSse,
+  isLoopbackAddress,
+  normalizeRequestedModelId,
+  GATEWAY_KEY_PREFIX,
+  generateGatewayKey
+} from '../src/main/gateway.js';
 
 const MODEL = {
   id: 'glm-5.3',
@@ -160,6 +167,46 @@ test('POST /v1/chat/completions aggregates SSE when the client asked for stream:
     assert.equal(json.choices[0].message.content, 'hello world');
     assert.equal(json.choices[0].finish_reason, 'stop');
     assert.equal(json.usage.total_tokens, 5);
+  });
+});
+
+test('model id normalization: MIR Harness-injected `workbuddy/<id>` and bare `<id>` both work', async () => {
+  // unit: prefix is stripped, raw ids and non-prefixed namespaces stay untouched
+  assert.equal(normalizeRequestedModelId('workbuddy/glm-5.3'), 'glm-5.3');
+  assert.equal(normalizeRequestedModelId('  workbuddy/glm-5.3  '), 'glm-5.3');
+  assert.equal(normalizeRequestedModelId('glm-5.3'), 'glm-5.3');
+  assert.equal(normalizeRequestedModelId('workbuddy/deepseek-v4.1-flash'), 'deepseek-v4.1-flash');
+  assert.equal(normalizeRequestedModelId('mccodex-mc/deepseek-v4.1-flash'), 'mccodex-mc/deepseek-v4.1-flash');
+  assert.equal(normalizeRequestedModelId('workbuddy/'), 'workbuddy/');
+  assert.equal(normalizeRequestedModelId(''), '');
+  assert.equal(normalizeRequestedModelId(undefined), '');
+
+  await withGateway({}, async ({ base, apiKey, requests }) => {
+    for (const model of ['workbuddy/glm-5.3', 'glm-5.3']) {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ model, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+      });
+      assert.equal(res.status, 200, `model ${model} must be accepted`);
+      const json = await res.json();
+      assert.equal(json.choices[0].message.content, 'hello world');
+      // the upstream always receives the raw upstream model id
+      const sent = JSON.parse(requests[requests.length - 1].body);
+      assert.equal(sent.model, 'glm-5.3', `model ${model} must be forwarded as the raw upstream id`);
+    }
+    assert.equal(requests.length, 2);
+  });
+
+  // a prefixed *unsupported* model still gets the Claude-specific explanation
+  await withGateway({}, async ({ base, apiKey }) => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model: 'workbuddy/claude-sonnet-4-5', messages: [] })
+    });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error.code, /unsupported_model:claude/);
   });
 });
 

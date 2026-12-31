@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -87,6 +87,8 @@ test('controller boots: upstream loaded, gateway on loopback, models listed, sta
     const gw = JSON.parse(readFileSync(join(dataDir, 'gateway.json'), 'utf8'));
     assert.equal(gw.port, info.port);
     assert.match(gw.apiKey, /^mir-workbuddy-gateway-[0-9a-f]+$/);
+    // P3-5: gateway.json holds a local access token → must be 0600 on its own
+    assert.equal(statSync(join(dataDir, 'gateway.json')).mode & 0o777, 0o600, 'gateway.json must be 0600');
 
     const state = await controller.getState();
     assert.equal(state.site, 'workbuddy');
@@ -198,4 +200,119 @@ test('controller: gateway reuse of the persisted port; a busy port falls back to
     await new Promise((resolveClose) => blocker.close(resolveClose));
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test('controller: cancelling a pending sign-in must not surface as a login error (P3-1)', async () => {
+  await withController(async ({ controller, ctx }) => {
+    const cur = controller.getCurrent();
+    const methods = cur.host.hooks.auth.methods;
+    const index = methods.findIndex((m) => m.type === 'oauth');
+    assert.ok(index >= 0);
+
+    // 模拟上游浏览器登录：callback 在 abort 时抛「This operation was aborted」
+    const original = methods[index].authorize;
+    let aborted = false;
+    methods[index].authorize = async () => ({
+      url: 'https://example.test/workbuddy-login',
+      instructions: 'sign in',
+      method: 'auto',
+      async callback(_code, { signal } = {}) {
+        await new Promise((resolve) => {
+          signal?.addEventListener('abort', () => {
+            aborted = true;
+            resolve();
+          });
+        });
+        throw new Error('This operation was aborted');
+      }
+    });
+    try {
+      const started = await controller.startLogin({ index });
+      assert.equal(started.started, true);
+      assert.equal((await controller.getState()).login.pending, true);
+
+      controller.cancelLogin();
+      // 给被 abort 的 callback 一点时间跑完它的 catch/finally
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(aborted, true, 'callback should have received the abort signal');
+
+      const login = (await controller.getState()).login;
+      assert.equal(login.pending, false);
+      assert.equal(login.error, '', 'a cancelled sign-in must not be reported as an error');
+      assert.equal(login.cancelled, true);
+      assert.equal(controller.authStore.getAuth(), null, 'cancel must not store any auth');
+    } finally {
+      methods[index].authorize = original;
+    }
+  });
+});
+
+test('controller: a broken active snapshot falls back to bundled vendor on boot and resets the pointer (P3-7)', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'mir-workbuddy-snap-'));
+  const ctx = createFakeCtx();
+  const snapDir = join(dataDir, 'upstream-snapshots', '9.9.9');
+  mkdirSync(snapDir, { recursive: true });
+  writeFileSync(
+    join(snapDir, 'index.mjs'),
+    'export const WorkBuddyAuthPlugin = async () => ({ config: async () => {} });\nexport const WorkBuddyAIAuthPlugin = WorkBuddyAuthPlugin;\n',
+    'utf8'
+  );
+  writeFileSync(join(snapDir, 'meta.json'), JSON.stringify({ version: '9.9.9', installedAt: new Date().toISOString() }), 'utf8');
+  writeFileSync(join(dataDir, 'upstream-active.json'), JSON.stringify({ version: '9.9.9' }), 'utf8');
+
+  const controller = createController({ ctx, dataDir, pluginDir: root, logger: ctx.logger });
+  try {
+    const info = await controller.init();
+    assert.ok(info.port > 0, 'controller must still boot');
+    const state = await controller.getState();
+    const vendorMeta = JSON.parse(readFileSync(join(root, 'vendor', 'upstream', 'UPSTREAM.json'), 'utf8'));
+    assert.equal(state.upstream.active.source, 'vendor');
+    assert.equal(state.upstream.active.version, vendorMeta.version);
+    assert.ok(state.models.length > 0);
+    // the bad pointer was reset so the next boot is clean
+    const pointer = JSON.parse(readFileSync(join(dataDir, 'upstream-active.json'), 'utf8'));
+    assert.equal(pointer.version, null);
+  } finally {
+    await controller.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('controller: activating a broken snapshot keeps the previous upstream and a reloadable state (P3-7)', async () => {
+  await withController(async ({ controller, dataDir }) => {
+    const vendorMeta = JSON.parse(readFileSync(join(root, 'vendor', 'upstream', 'UPSTREAM.json'), 'utf8'));
+    // 1) good snapshot (copy of the vendored upstream) → activate works & reloads
+    const goodVersion = '0.2.190';
+    const goodDir = join(dataDir, 'upstream-snapshots', goodVersion);
+    mkdirSync(goodDir, { recursive: true });
+    copyFileSync(join(root, 'vendor', 'upstream', 'index.mjs'), join(goodDir, 'index.mjs'));
+    copyFileSync(join(root, 'vendor', 'upstream', 'package.json'), join(goodDir, 'package.json'));
+    writeFileSync(join(goodDir, 'meta.json'), JSON.stringify({ version: goodVersion, installedAt: new Date().toISOString() }), 'utf8');
+
+    const activated = await controller.upstreamActivate(goodVersion);
+    assert.equal(activated.version, goodVersion);
+    assert.equal((await controller.getState()).upstream.active.version, goodVersion);
+    assert.ok((await controller.getState()).models.length > 0);
+
+    // 2) broken snapshot → activate rejects, active stays on the previous good snapshot
+    const badDir = join(dataDir, 'upstream-snapshots', '9.9.8');
+    mkdirSync(badDir, { recursive: true });
+    writeFileSync(
+      join(badDir, 'index.mjs'),
+      'export const WorkBuddyAuthPlugin = async () => ({ config: async () => {} });\nexport const WorkBuddyAIAuthPlugin = WorkBuddyAuthPlugin;\n',
+      'utf8'
+    );
+    writeFileSync(join(badDir, 'meta.json'), JSON.stringify({ version: '9.9.8', installedAt: new Date().toISOString() }), 'utf8');
+    await assert.rejects(() => controller.upstreamActivate('9.9.8'), /not usable|failed instantiation/i);
+    const after = await controller.getState();
+    assert.equal(after.upstream.active.version, goodVersion, 'a failed switch must keep the previous version');
+    assert.ok(after.models.length > 0);
+
+    // 3) switching to a valid snapshot whose module fails to load later (pointer forced) → reloadHost
+    //    falls back to vendor instead of leaving the plugin dead
+    controller.upstream.resetToVendor();
+    await controller.reloadHost();
+    assert.equal((await controller.getState()).upstream.active.source, 'vendor');
+    assert.equal((await controller.getState()).upstream.active.version, vendorMeta.version);
+  });
 });

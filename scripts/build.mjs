@@ -3,20 +3,39 @@ import vue from '@vitejs/plugin-vue';
 import esbuild from 'esbuild';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { existsSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 
 const __dirname = resolve(fileURLToPath(import.meta.url), '..');
 const root = resolve(__dirname, '..');
+// Vite 的 outDir 不能是仓库根（会告警且有覆盖源码的风险）→ 先打到临时目录再搬到仓库根，
+// 产物文件名/内容与之前保持一致（可 cmp 复现）。
+const tmpOut = join(root, '.build-tmp');
+const ARTIFACTS = ['main.js', 'main.js.map'];
+
+function cleanTmp() {
+  rmSync(tmpOut, { recursive: true, force: true });
+}
+
+function moveIntoRepo(fromDir, name, targetName = name) {
+  const src = join(fromDir, name);
+  if (!existsSync(src)) return false;
+  const dest = join(root, targetName);
+  rmSync(dest, { force: true });
+  renameSync(src, dest);
+  return true;
+}
 
 async function buildRenderer() {
   console.log('[build] Building renderer entry -> main.js + mir.css ...');
+  cleanTmp();
+  mkdirSync(tmpOut, { recursive: true });
   await build({
     root,
     configFile: false,
     plugins: [vue()],
     build: {
-      outDir: root,
-      emptyOutDir: false,
+      outDir: tmpOut,
+      emptyOutDir: true,
       lib: {
         entry: resolve(root, 'src/renderer/index.js'),
         formats: ['es'],
@@ -32,18 +51,15 @@ async function buildRenderer() {
     }
   });
 
+  for (const name of ARTIFACTS) moveIntoRepo(tmpOut, name);
+
   // Vite lib mode names the stylesheet after the package; normalize it to mir.css
-  const candidates = ['mir-workbuddy.css', 'style.css', 'main.css'];
-  const targetCss = join(root, 'mir.css');
-  for (const name of candidates) {
-    const candidate = join(root, name);
-    if (existsSync(candidate)) {
-      if (existsSync(targetCss) && candidate !== targetCss) rmSync(targetCss);
-      renameSync(candidate, targetCss);
-      console.log(`[build] Renamed ${name} -> mir.css`);
-      break;
-    }
+  const cssName = readdirSync(tmpOut).find((f) => f.endsWith('.css'));
+  if (cssName) {
+    moveIntoRepo(tmpOut, cssName, 'mir.css');
+    console.log(`[build] Renamed ${cssName} -> mir.css`);
   }
+  cleanTmp();
 }
 
 async function buildMain() {

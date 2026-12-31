@@ -17,6 +17,7 @@
 
 import http from 'node:http';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { HARNESS_MODEL_PREFIX } from '../shared/harnessMerge.js';
 
 /** 固定标记前缀：渲染层 / 卸载逻辑靠它识别「这是本插件注入的 Harness 模型条目」。 */
 export const GATEWAY_KEY_PREFIX = 'mir-workbuddy-gateway';
@@ -28,6 +29,23 @@ export function generateGatewayKey() {
 
 export function isValidGatewayKey(key) {
   return typeof key === 'string' && key.startsWith(`${GATEWAY_KEY_PREFIX}-`) && key.length > GATEWAY_KEY_PREFIX.length + 8;
+}
+
+/**
+ * 归一化请求里的模型 id。
+ *
+ * MIR Harness 会把模型配置里的 `id` 原样放进 `body.model`，而我们注入 Harness 的 id 带
+ * `workbuddy/` 前缀（避免与用户同名的 `deepseek-v4.1-flash` 等撞车，见 harnessMerge.js）。
+ * 上游只认原始 id，所以网关在查表前把前缀剥掉；**原始 id 也继续支持**（直连网关的客户端、
+ * 外部 ACP Agent 会用裸 id）。
+ */
+export function normalizeRequestedModelId(raw) {
+  const id = String(raw ?? '').trim();
+  if (id.startsWith(HARNESS_MODEL_PREFIX)) {
+    const rest = id.slice(HARNESS_MODEL_PREFIX.length).trim();
+    if (rest) return rest;
+  }
+  return id;
 }
 
 /** 本机地址判定（含 IPv6 回环与 IPv4-mapped）。 */
@@ -211,8 +229,10 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     } catch {
       return openAiError(res, 400, 'request body is not valid JSON');
     }
-    const modelId = String(body?.model ?? '').trim();
-    if (!modelId) return openAiError(res, 400, 'request is missing "model"');
+    const requestedModel = String(body?.model ?? '').trim();
+    if (!requestedModel) return openAiError(res, 400, 'request is missing "model"');
+    // `workbuddy/<id>`（MIR Harness 里注入的 id）与裸 `<id>` 都接受
+    const modelId = normalizeRequestedModelId(requestedModel);
 
     let listed;
     try {
@@ -235,11 +255,11 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
       if (blocked) {
         const message =
           blocked.reason === 'claude'
-            ? `WorkBuddy model "${modelId}" is served on the Anthropic Messages API (/v1/messages); MIR Harness only speaks OpenAI-compatible /chat/completions, so Claude models are not supported yet`
-            : `WorkBuddy model "${modelId}" is not an OpenAI-compatible chat model`;
+            ? `WorkBuddy model "${requestedModel}" is served on the Anthropic Messages API (/v1/messages); MIR Harness only speaks OpenAI-compatible /chat/completions, so Claude models are not supported yet`
+            : `WorkBuddy model "${requestedModel}" is not an OpenAI-compatible chat model`;
         return openAiError(res, 400, message, { code: `unsupported_model:${blocked.reason || 'other'}` });
       }
-      return openAiError(res, 404, `unknown model: ${modelId}`, { code: 'model_not_found' });
+      return openAiError(res, 404, `unknown model: ${requestedModel}`, { code: 'model_not_found' });
     }
 
     const hostObj = getHost();

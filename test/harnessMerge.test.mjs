@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   GATEWAY_KEY_PREFIX,
   HARNESS_MODEL_PREFIX,
+  isLocalGatewayBase,
   buildHarnessModels,
   harnessModelId,
   isGatewayKey,
@@ -39,8 +40,15 @@ test('model ids are namespaced and reversible', () => {
   assert.equal(harnessModelId('  '), '');
   assert.equal(isGatewayKey(`${GATEWAY_KEY_PREFIX}-abc`), true);
   assert.equal(isGatewayKey('magpie'), false);
-  assert.equal(isWorkbuddyHarnessModel({ id: `${HARNESS_MODEL_PREFIX}x` }), true);
+  // 主判据：apiKey 带网关标记（与 id 无关）
   assert.equal(isWorkbuddyHarnessModel({ id: 'x', apiKey: `${GATEWAY_KEY_PREFIX}-abc` }), true);
+  assert.equal(isWorkbuddyHarnessModel({ id: `${HARNESS_MODEL_PREFIX}x`, apiKey: `${GATEWAY_KEY_PREFIX}-abc` }), true);
+  // 辅判据：workbuddy/ 前缀 + 没有自有 apiKey + apiBase 指向本机回环网关
+  assert.equal(isWorkbuddyHarnessModel({ id: `${HARNESS_MODEL_PREFIX}x`, apiBase: 'http://127.0.0.1:41234/v1' }), true);
+  // 仅凭前缀**不**认领：用户自建的同前缀模型绝不能被误删
+  assert.equal(isWorkbuddyHarnessModel({ id: `${HARNESS_MODEL_PREFIX}my-model` }), false);
+  assert.equal(isWorkbuddyHarnessModel({ id: `${HARNESS_MODEL_PREFIX}my-model`, apiKey: 'user-key' }), false);
+  assert.equal(isWorkbuddyHarnessModel({ id: `${HARNESS_MODEL_PREFIX}my-model`, apiBase: 'https://api.example.com/v1' }), false);
   assert.equal(isWorkbuddyHarnessModel({ id: 'deepseek-chat', apiKey: 'user-key' }), false);
 });
 
@@ -104,4 +112,43 @@ test('unwire removes only our models and restores a sane default model', () => {
   const untouched = removeHarnessModels(BASE_CONFIG);
   assert.deepEqual(untouched.config.models.map((m) => m.id), ['deepseek-chat', 'mccodex-mc/deepseek-v4.1-flash']);
   assert.equal(untouched.config.model, 'deepseek-chat');
+});
+
+test("a user's own `workbuddy/...` model is never claimed or removed (P3-4)", () => {
+  const userModel = { id: 'workbuddy/my-model', name: 'My own workbuddy model', apiKey: 'my-own-key' };
+  const userModelInherit = { id: 'workbuddy/inherited', name: 'inherits top-level key' };
+  const config = {
+    apiBase: 'https://api.example.com/v1',
+    apiKey: 'top-level-key',
+    model: 'workbuddy/my-model',
+    models: [userModel, userModelInherit]
+  };
+  assert.equal(isLocalGatewayBase('http://127.0.0.1:41234/v1'), true);
+  assert.equal(isLocalGatewayBase('https://api.example.com/v1'), false);
+  assert.equal(isWorkbuddyHarnessModel(userModel), false);
+  assert.equal(isWorkbuddyHarnessModel(userModelInherit), false);
+
+  // merge 只追加我们自己的条目，用户的两个 workbuddy/* 都保留
+  const merged = mergeHarnessConfig(config, { ...GW, models: MODELS });
+  assert.deepEqual(merged.config.models.map((m) => m.id).sort(), [
+    'workbuddy/deepseek-v4.1-flash',
+    'workbuddy/glm-5.3',
+    'workbuddy/inherited',
+    'workbuddy/my-model'
+  ]);
+  assert.deepEqual(merged.removed, []);
+  assert.equal(merged.config.model, 'workbuddy/my-model', 'user default model must not change');
+
+  // 第二次合并替换我们自己的条目，用户模型依旧在
+  const again = mergeHarnessConfig(merged.config, { ...GW, models: [MODELS[0]] });
+  assert.deepEqual(again.removed.sort(), ['workbuddy/deepseek-v4.1-flash', 'workbuddy/glm-5.3']);
+  assert.deepEqual(again.config.models.map((m) => m.id).sort(), [
+    'workbuddy/deepseek-v4.1-flash',
+    'workbuddy/inherited',
+    'workbuddy/my-model'
+  ]);
+
+  // 取消接入：只摘掉我们注入的条目
+  const unwired = removeHarnessModels(merged.config);
+  assert.deepEqual(unwired.config.models.map((m) => m.id).sort(), ['workbuddy/inherited', 'workbuddy/my-model']);
 });

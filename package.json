@@ -6,7 +6,7 @@
   "main": "main-main.js",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "node --check src/shared/upstream.js src/shared/models.js src/shared/harnessMerge.js src/shared/paths.js src/main/authStore.js src/main/shim.js src/main/gateway.js src/main/upstreamManager.js src/main/controller.js src/main/index.js src/renderer/index.js src/renderer/api.js src/renderer/harness.js src/renderer/sync.js src/renderer/i18n.js scripts/build.mjs scripts/sync-upstream.mjs scripts/smoke-upstream.mjs",
+    "check": "node scripts/check.mjs",
     "test": "node --test test/*.test.mjs",
     "sync-upstream": "node scripts/sync-upstream.mjs",
     "smoke:upstream": "node scripts/smoke-upstream.mjs"

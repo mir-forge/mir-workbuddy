@@ -9,7 +9,7 @@
 
 ## 它做什么
 
-把 WorkBuddy（腾讯 CodeBuddy 系：国内站 `copilot.tencent.com`）的模型接到 **MIR Harness**，让用户在 MIR 的「设置 → 模型」里直接选用：
+把 WorkBuddy（腾讯 CodeBuddy 系：国内站 `copilot.tencent.com`）的模型接到 **MIR Harness**，让用户在 MIR 的「设置 → AI 与引擎 → 模型与密钥」里直接选用：
 
 ```
 MIR 插件主进程（Electron 主进程内）
@@ -24,7 +24,9 @@ MIR 插件主进程（Electron 主进程内）
 
 - 登录方式：**浏览器 OAuth**、**桌面端签入**、**API Key**、**企业版（带登录域名）**（上游 `auth.methods` 四种）。
 - 凭据只存在 `<MIR userData>/plugin-data/mir-workbuddy/auth.json`，文件权限 **0600**；`refresh` token（rotating、一次性）不进日志、不进面板、不进任何导出。
-- 「一键接入」把选中的模型**合并**写进 MIR Harness 配置（`~/.mir-harness/config.json`，经 `window.electronAPI.acpGetHarnessConfig / acpSetHarnessConfig`，保留你已有的 provider / 模型），注入条目的 id 带 `workbuddy/` 前缀、apiKey 带固定标记 `mir-workbuddy-gateway-…`，端口变了会自动改写。
+- 「一键接入」把选中的模型**合并**写进 MIR Harness 配置（`~/.mir-harness/config.json`，经 `window.electronAPI.acpGetHarnessConfig / acpSetHarnessConfig`，保留你已有的 provider / 模型）：注入条目的 id 带 `workbuddy/` 前缀（避免与用户同名 id 撞车）、apiKey 带固定标记 `mir-workbuddy-gateway-…`，端口变了会自动改写。
+  - MIR Harness 会把配置里的 `id` **原样**发到 `POST {apiBase}/chat/completions` 的 `body.model`，所以本地网关在查表前会把 `workbuddy/` 前缀剥掉（裸 id 也照样接受，直连网关的外部客户端不受影响）。
+  - 识别「哪些条目是本插件注入的」以 **apiKey 标记为主判据**（id 前缀只作辅助），用户自建的 `workbuddy/xxx` 模型不会被误删或改写。
 
 ---
 
@@ -37,10 +39,10 @@ MIR 插件主进程（Electron 主进程内）
    npm install
    npm run build
    ```
-2. MIR → 插件管理 → 「从本地目录安装」→ 选本仓库目录；或把本仓库推到 `github.com/mir-forge/mir-workbuddy` 后走插件市场 / 「从 Git 仓库安装」。
+2. MIR → 左栏 **插件与市场** → 「从文件夹安装」→ 选本仓库目录；或把本仓库推到 `github.com/mir-forge/mir-workbuddy` 后走插件市场 / 「从 Git 仓库安装」。
 3. 启用插件后，左侧栏出现 **WorkBuddy** 面板。
 
-> 运行环境：MIR ≥ 0.3.33（其实只用到 `ctx.panels.registerGlobal` 与 preload 的 `acpGetHarnessConfig / acpSetHarnessConfig`）；插件主进程跑在 Electron 主进程（Node 22），**零运行时 npm 依赖**（上游 `index.mjs` 只用 `node:crypto/fs/os/path/zlib`）。
+> 运行环境：MIR ≥ 0.3.37（`acpGetHarnessConfig / acpSetHarnessConfig` 自 v0.3.37 起提供；其余只用到 `ctx.panels.registerGlobal` 等老 API）；插件主进程跑在 Electron 主进程（Node 22），**零运行时 npm 依赖**（上游 `index.mjs` 只用 `node:crypto/fs/os/path/zlib`）。
 
 ---
 
@@ -63,8 +65,8 @@ MIR 插件主进程（Electron 主进程内）
 
 1. 「模型」区会列出账号可用的模型（已登录时优先用账号的实时模型表 `provider.models`，失败回落上游内置表；可通过「刷新模型」手动刷新）。默认全选，按需勾掉不要的。
 2. 「接入 MIR」区点 **「一键接入 MIR Harness」**（可先在旁边下拉里选「同时设为默认模型」）。
-3. 面板提示「已接入 N 个模型（workbuddy/*），到 设置 → 模型 里可见」。
-4. 打开 **MIR → 设置 → AI 智能体 → 模型与接口**，在模型下拉里就能看到 `WorkBuddy · DeepSeek-V4.1-Flash (workbuddy/deepseek-v4.1-flash)` 之类的条目，选中即可用；已开的会话无需重启（`acpSetHarnessConfig` 会触发会话配置热刷）。
+3. 面板提示「已接入 N 个模型（workbuddy/*），到 设置 → 模型与密钥 里可见」。
+4. 打开 **MIR → 设置 → AI 与引擎 → 模型与密钥**，在模型下拉里就能看到 `WorkBuddy · DeepSeek-V4.1-Flash (workbuddy/deepseek-v4.1-flash)` 之类的条目，选中即可用；已开的会话无需重启（`acpSetHarnessConfig` 会触发会话配置热刷）。
 5. 想撤销：面板里点「取消接入（移除 workbuddy/* 模型）」——只会移除本插件注入的条目，你自己的模型不动。
 
 > **Claude 系模型为什么不在列表里**：WorkBuddy 的 Claude 模型只在 Anthropic Messages 协议（`/v1/messages`）上服务，而 MIR Harness 写死了 `api: 'openai-completions'`（只会发 `/chat/completions`）。面板里 Claude 模型会显示为「暂不支持」（灰色）；其余模型（deepseek-v4.1-flash / glm-5.3 / kimi-k3.1-pro / minimax-m3 等，含免费额度）都可用。语音类模型（TTS / 转写）不是 chat 模型，也不列入。
@@ -156,12 +158,14 @@ HTTPS_PROXY=http://127.0.0.1:7899 npm run sync-upstream
 ## 开发与门禁
 
 ```bash
-npm run check          # node --check 全部源码（语法门禁）
+npm run check          # 逐文件 node --check 语法门禁（js/mjs 各起一次；.vue 抽 <script> 块校验），输出被校验文件数
 npm test               # node --test test/*.test.mjs（全部离线，不依赖真实网络 / 真实账号）
-npm run build          # vite 打渲染层 main.js + mir.css；esbuild 打 main-main.js
+npm run build          # vite 打渲染层 main.js + mir.css（先到 .build-tmp 再搬到仓库根）；esbuild 打 main-main.js
 npm run smoke:upstream # 用 shim 实例化 vendor 上游并打印模型数
 npm run sync-upstream  # 跟进上游（见上）
 ```
+
+> `node --check a.js b.js c.js` 在 Node 里只校验**第一个**文件（后面的全被忽略），所以门禁不是拼一串文件名，而是 `scripts/check.mjs` 逐文件起 `node --check`；`.js/.mjs` 会复制成临时 `.mjs` 再校验（Node 22 在无 `type:module` 的目录里对 `.js` 即使有语法错也会 exit 0）。`test/checkGate.test.mjs` 用「最后一个文件是坏的」反例自证门禁会拦。`node scripts/check.mjs --json` 可拿到被校验文件清单（测试用它核对每个文件都被覆盖）。
 
 构建产物 `main.js` / `mir.css` / `main-main.js` 与 `node_modules/` 不进 git（与 `mir-adblock` 等插件一致），MIR 安装时自动 `npm install && npm run build`。
 
@@ -172,11 +176,14 @@ npm run sync-upstream  # 跟进上游（见上）
 | `test/shim.test.mjs` | shim 实例化上游 → hook 集合完整、`config()` 产出模型、`chat.headers`、未登录 `loader() === {}`、`client.auth.set/lock` 落盘、日志不泄漏 token、`validateHooks` 拒绝契约变更 |
 | `test/models.test.mjs` | 只放行 OpenAI 兼容（`/v2`）模型；Claude（`/v1`）被排除并标记 `reason:'claude'`；语音模型标记 `speech`；用真实 vendor 上游校验全部模型 |
 | `test/authStore.test.mjs` | `auth.json` 0600 写入 / 读回 / 清除；api / desktop 形状；日志与面板描述不含 token |
-| `test/gateway.test.mjs` | `/v1/models`；`/v1/chat/completions` 流式**逐块透传**（用「门闩」流证明不是整包缓冲）；非流式聚合；错 key / 未知模型 / Claude / 未登录 / 上游非 2xx 透传；非回环拒绝；`aggregateSse` |
+| `test/gateway.test.mjs` | `/v1/models`；`/v1/chat/completions` 流式**逐块透传**（用「门闩」流证明不是整包缓冲）；非流式聚合；`workbuddy/<id>` 与裸 `<id>` 两种模型 id 都被接受且上游收到原始 id；错 key / 未知模型 / Claude（含带前缀）/ 未登录 / 上游非 2xx 透传；非回环拒绝；`aggregateSse` |
+| `test/contract.test.mjs` | **跨模块契约**：真实 vendored 上游模型 → `mergeHarnessConfig` 注入的 `workbuddy/<raw>` id → 按 MIR 的方式发 `POST {model.apiBase}/chat/completions`（`body.model = model.id`、`Bearer model.apiKey`）→ 网关归一化 → 上游收到 `<raw>` 且 200 |
 | `test/upstream.test.mjs` | semver 比较与升级决策；registry 元数据解析；sha512 / sha256 integrity 校验与篡改检测；tar.gz 解包；`UPSTREAM.json` 字段 |
 | `test/snapshot.test.mjs` | 快照激活 / 回滚到 vendor / 切旧版本；损坏快照被拒且保留旧版本；删除保护；`checkLatest`；`install`（下载 + 校验 + 冒烟 + 切换）与 integrity 失败 / tarball 失败 / 冒烟失败时保持旧版本；ESM 缓存按版本失效 |
-| `test/controller.test.mjs` | 控制器启动（上游加载 / 网关回环 / 模型 17 个 / 状态不含 token）；API Key 登录 0600；登出；选项与勾选持久化；额度 / 签到未登录文案；端口复用与端口被占换新端口并落盘 |
-| `test/harnessMerge.test.mjs` | Harness 配置合并：保留用户模型、替换本插件条目、端口漂移改写、取消接入 |
+| `test/syncUpstream.test.mjs` | `scripts/sync-upstream.mjs` 的 `runSync`：**篡改 tarball 被 sha512 拦下且 vendor 一字节不动**；package.json 版本不一致被拒；正常升级写 vendor + UPSTREAM.json provenance + 跑冒烟；冒烟失败回滚；`--check` / 已是最新不写盘；`--no-test` 跳过冒烟；registry 全挂 / 缺 index.mjs 的报错 |
+| `test/controller.test.mjs` | 控制器启动（上游加载 / 网关回环 / 模型 17 个 / 状态不含 token / `gateway.json` 0600）；API Key 登录 0600；登出；选项与勾选持久化；额度 / 签到未登录文案；端口复用与端口被占换新端口并落盘；**取消登录不写 error**；**启动时激活快照坏了自动回落 vendor 并复位指针**；切坏快照保持原版本 |
+| `test/harnessMerge.test.mjs` | Harness 配置合并：保留用户模型、替换本插件条目、端口漂移改写、取消接入；**用户自建 `workbuddy/xxx` 不被认领 / 删除 / 改写默认模型**（apiKey 标记为主判据） |
+| `test/checkGate.test.mjs` | `npm run check` 门禁自证：被校验文件清单覆盖 `src/`+`scripts/`+`test/` 全部源码；「最后一个文件语法错」反例必须 exit 1（对照 `node --check a b` 只看第一个）；`.vue` `<script>` 块语法错会被拦；不存在的目标显式报错 |
 
 ---
 

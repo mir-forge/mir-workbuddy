@@ -320,6 +320,15 @@ export function createUpstreamManager({ pluginDir, dataDir, fetchImpl, verifyMod
     return { ok: true, version: target, source: 'snapshot', previous: { source: prev.source, version: prev.version } };
   }
 
+  /**
+   * 强制把激活指针复位到 vendor 内置版（不做自检、不抛错）。
+   * 给恢复链用：重载失败后连「切回上一版」也失败时，绝不让指针停在坏快照上（P3-7）。
+   */
+  function resetToVendor() {
+    writeActivePointer(null);
+    return { ok: true, source: 'vendor', version: getVendorInfo().version };
+  }
+
   function removeSnapshot(version) {
     const target = String(version || '').trim();
     if (readActivePointer().version === target) throw new Error(`snapshot ${target} is active; switch away before removing it`);
@@ -352,6 +361,7 @@ export function createUpstreamManager({ pluginDir, dataDir, fetchImpl, verifyMod
     downloadSnapshot,
     install,
     activate,
+    resetToVendor,
     removeSnapshot,
     summary,
     readActivePointer

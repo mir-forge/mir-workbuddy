@@ -7,7 +7,7 @@
   "main": "main.js",
   "mainMain": "main-main.js",
   "engines": {
-    "mir": ">=0.3.33"
+    "mir": ">=0.3.37"
   },
   "homepage": "https://github.com/mir-forge/mir-workbuddy",
   "repository": "https://github.com/mir-forge/mir-workbuddy",

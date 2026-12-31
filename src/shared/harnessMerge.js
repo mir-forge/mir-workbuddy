@@ -6,9 +6,15 @@
  * MIR 会走自己的 normalize + 会话热刷（无需重启）。
  *
  * 注入的模型条目用两重标记识别：
- *   1. 模型 id 统一加 `workbuddy/` 前缀（避免与用户已有的 `deepseek-v4.1-flash` 等同名 id 撞车，
- *      MIR 的 normalizeModels 按 id 去重且保留先出现的那个）；
- *   2. `apiKey` 以网关固定标记 `mir-workbuddy-gateway` 开头（端口漂移后据此找回并改写）。
+ *   1. **主判据**：`apiKey` 以网关固定标记 `mir-workbuddy-gateway` 开头
+ *      （我们自己写进去的每一条都带它；端口漂移 / 取消接入都据此找回，绝不会误伤用户自建模型）；
+ *   2. **辅判据**：id 以 `workbuddy/` 开头 **且** 没有自己的 apiKey 且 apiBase 指向本机回环网关
+ *      （覆盖「用户手工删掉 apiKey」「旧版本遗留」这类只剩 id 前缀的情形）。
+ *      仅凭 `workbuddy/` 前缀**不**认领 —— 用户完全可以自建一个 `workbuddy/my-model`。
+ *
+ * 模型 id 加 `workbuddy/` 前缀是为了避免与用户已有的 `deepseek-v4.1-flash` 等同名 id 撞车
+ * （MIR 的 normalizeModels 按 id 去重且保留先出现的那个）；网关侧会把前缀归一化回来
+ * （见 gateway.js `normalizeRequestedModelId`）。
  */
 
 /** 网关 apiKey 的固定标记前缀（后面跟一段随机串，见 gateway.js）。 */
@@ -38,12 +44,24 @@ export function isGatewayKey(key) {
   return typeof key === 'string' && key.startsWith(GATEWAY_KEY_PREFIX);
 }
 
-/** 是不是本插件注入的模型条目（按 id 前缀或 apiKey 标记判定）。 */
+/** apiBase 是否指向本机回环上的网关（`http://127.0.0.1:<port>/v1`）。 */
+export function isLocalGatewayBase(apiBase) {
+  return /^http:\/\/127\.0\.0\.1:\d{1,5}\/v1\/?$/.test(String(apiBase ?? '').trim());
+}
+
+/**
+ * 是不是本插件注入的模型条目。
+ * 主判据 = apiKey 带网关标记；辅判据 = `workbuddy/` 前缀 + 无自有 apiKey + apiBase 指向本机网关。
+ * 用户自建的 `workbuddy/xxx`（无网关 apiKey、不带本机网关 apiBase）**不会**被认领。
+ */
 export function isWorkbuddyHarnessModel(model) {
   if (!model || typeof model !== 'object') return false;
+  if (isGatewayKey(model.apiKey)) return true;
   const id = String(model.id ?? '');
-  if (id.startsWith(HARNESS_MODEL_PREFIX)) return true;
-  return isGatewayKey(model.apiKey);
+  if (!id.startsWith(HARNESS_MODEL_PREFIX)) return false;
+  const hasOwnKey = typeof model.apiKey === 'string' && model.apiKey.trim() !== '';
+  if (hasOwnKey) return false;
+  return isLocalGatewayBase(model.apiBase);
 }
 
 /**
@@ -100,7 +118,8 @@ export function mergeHarnessConfig(config, { apiBase, apiKey, models, defaultMod
 
   let model = typeof base.model === 'string' ? base.model : '';
   const injectedIds = new Set(ours.map((m) => m.id));
-  const hadOurs = removed.includes(model) || model.startsWith(HARNESS_MODEL_PREFIX);
+  // 只有「被我们替换掉的条目」才算我们的默认模型；用户自建的 `workbuddy/xxx` 不能因前缀被改写
+  const hadOurs = removed.includes(model);
   if (defaultModelId && injectedIds.has(harnessModelId(defaultModelId))) {
     model = harnessModelId(defaultModelId);
   } else if (!model || (hadOurs && !injectedIds.has(model))) {

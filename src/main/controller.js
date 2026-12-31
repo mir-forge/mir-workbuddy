@@ -8,7 +8,7 @@
  *   - 上游切换失败时保持旧版本（下载 / 校验 / 实例化任一步失败都会回退）。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createWorkBuddyHost } from './shim.js';
 import { authLogLine, createAuthStore, describeAuth, redactLogText } from './authStore.js';
@@ -64,8 +64,11 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
 
   const authStore = createAuthStore({ dir: dataDir, logger: log });
   let options = normalizeOptions(kv.get('options'));
-  let login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+  let login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
   let loginAbort = null;
+  // 每次登录尝试 +1；取消 / 新登录后旧 callback 的结果一律丢弃（否则 abort 的 callback 会把
+  // 错误写成「This operation was aborted」并把面板刷成失败的假象）
+  let loginSeq = 0;
   let latestInfo = null;
   let modelCache = null;
   let current = null; // { host, provider, staticModels, staticUnsupported, info }
@@ -130,8 +133,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return { models: built.models.length, unsupported: built.unsupported.length };
   }
 
-  async function reloadHost() {
-    const info = upstream.resolveActive();
+  async function loadFromInfo(info) {
     if (!existsSync(info.indexFile)) throw new Error(`upstream index.mjs not found: ${info.indexFile}`);
     const mod = await upstream.importUpstream(info.indexFile, info.version);
     const built = await buildHost(mod, authStore);
@@ -147,6 +149,24 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       `[mir-workbuddy] upstream ${info.version} loaded (${info.source}), ${built.models.length} compatible model(s), ${built.unsupported.length} unsupported`
     );
     return current;
+  }
+
+  /**
+   * 加载当前激活的上游。**启动时若激活的快照坏了（或缺失），自动落回 vendor 内置版并把
+   * 激活指针复位**——否则一个坏指针会让插件每次启动都直接失败（P3-7）。
+   */
+  async function reloadHost() {
+    const info = upstream.resolveActive();
+    try {
+      return await loadFromInfo(info);
+    } catch (err) {
+      if (info.source !== 'snapshot') throw err;
+      log.warn(
+        `[mir-workbuddy] active snapshot ${info.version} failed to load (${redactLogText(err?.message || err)}); falling back to the bundled upstream`
+      );
+      upstream.resetToVendor();
+      return await loadFromInfo(upstream.resolveActive());
+    }
   }
 
   function requireCurrent() {
@@ -297,11 +317,13 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       throw new Error('upstream authorize() returned no callback');
     }
 
+    const seq = ++loginSeq;
     login = {
       pending: true,
       url: handle.url || '',
       instructions: handle.instructions || '',
       error: '',
+      cancelled: false,
       methodIndex: index
     };
     pushLogin();
@@ -312,6 +334,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     const run = async () => {
       try {
         const res = await handle.callback(undefined, { signal: ac.signal });
+        if (seq !== loginSeq) return; // 已被取消 / 被新的登录取代：丢弃结果
         if (res && res.type === 'success') {
           const next = authFromSignIn(res);
           const prev = authStore.getAuth();
@@ -322,7 +345,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
             sameAccount = false;
           }
           authStore.setAuth(next);
-          login = { pending: false, url: '', instructions: '', error: '', methodIndex: null, sameAccount };
+          login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null, sameAccount };
           modelCache = null;
           log.info(`[mir-workbuddy] signed in: ${authLogLine(authStore.getAuth())}`);
         } else {
@@ -331,21 +354,26 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
             url: '',
             instructions: '',
             error: redactLogText(res?.error || 'sign-in failed'),
+            cancelled: false,
             methodIndex: null
           };
         }
       } catch (err) {
+        if (seq !== loginSeq) return; // 取消导致的 abort 不算登录失败
         login = {
           pending: false,
           url: '',
           instructions: '',
           error: redactLogText(err?.message || String(err)),
+          cancelled: false,
           methodIndex: null
         };
       } finally {
-        loginAbort = null;
-        pushLogin();
-        await pushChanged();
+        if (loginAbort === ac) loginAbort = null;
+        if (seq === loginSeq) {
+          pushLogin();
+          await pushChanged();
+        }
       }
     };
     void run();
@@ -353,13 +381,17 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return { started: true, url: login.url, instructions: login.instructions, pending: true };
   }
 
+  /** 用户主动取消：作废当前登录尝试（abort 后旧 callback 的一切结果都会被丢弃）。 */
   function cancelLogin() {
+    loginSeq++;
+    const ac = loginAbort;
+    loginAbort = null;
     try {
-      loginAbort?.abort();
+      ac?.abort();
     } catch {
       // ignore
     }
-    login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+    login = { pending: false, url: '', instructions: '', error: '', cancelled: true, methodIndex: null };
     pushLogin();
     return { cancelled: true };
   }
@@ -374,21 +406,29 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   function loginApiKey(key) {
     const value = String(key ?? '').trim();
     if (!value) throw new Error('API key is empty');
-    authStore.setAuth({ type: 'api', key: value, accountId: 'API Key' });
-    login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
-    modelCache = null;
-    log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(authStore.getAuth())}`);
-    return { ok: true, signedIn: true };
-  }
-
-  function logout() {
+    loginSeq++;
     try {
       loginAbort?.abort();
     } catch {
       // ignore
     }
     loginAbort = null;
-    login = { pending: false, url: '', instructions: '', error: '', methodIndex: null };
+    authStore.setAuth({ type: 'api', key: value, accountId: 'API Key' });
+    login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
+    modelCache = null;
+    log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(authStore.getAuth())}`);
+    return { ok: true, signedIn: true };
+  }
+
+  function logout() {
+    loginSeq++;
+    try {
+      loginAbort?.abort();
+    } catch {
+      // ignore
+    }
+    loginAbort = null;
+    login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
     authStore.clear();
     modelCache = null;
     log.info('[mir-workbuddy] signed out');
@@ -429,19 +469,39 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return res;
   }
 
+  /**
+   * 重载失败后的恢复链：先切回 `previous`；若连切回也失败（例如旧快照本身坏了），
+   * 把激活指针强制复位到 vendor 内置版再加载——绝不让 upstream-active.json 停在坏快照上。
+   */
+  async function recoverUpstream(previous, failure) {
+    const revertTo = previous?.source === 'snapshot' ? previous.version : 'vendor';
+    try {
+      await upstream.activate(revertTo);
+      await reloadHost();
+      return { recoveredTo: revertTo };
+    } catch (revertErr) {
+      log.warn(
+        `[mir-workbuddy] revert to ${revertTo} after failed reload also failed (${redactLogText(revertErr?.message || revertErr)}); forcing bundled upstream`
+      );
+    }
+    upstream.resetToVendor();
+    try {
+      await reloadHost();
+      return { recoveredTo: 'vendor', forced: true };
+    } catch (vendorErr) {
+      log.error(`[mir-workbuddy] bundled upstream failed to load after ${redactLogText(failure)}: ${redactLogText(vendorErr?.message || vendorErr)}`);
+      return { recoveredTo: null };
+    }
+  }
+
   async function upstreamInstall(version) {
     const res = await upstream.install(version);
     try {
       await reloadHost();
     } catch (err) {
-      const revertTo = res.previous?.source === 'snapshot' ? res.previous.version : 'vendor';
-      try {
-        await upstream.activate(revertTo);
-        await reloadHost();
-      } catch (revertErr) {
-        log.warn(`[mir-workbuddy] revert after failed reload also failed: ${redactLogText(revertErr?.message || revertErr)}`);
-      }
-      throw new Error(`installed ${res.version} but activating it failed (kept ${res.previous?.version || 'previous'}): ${err?.message || err}`);
+      const recovery = await recoverUpstream(res.previous, err?.message || String(err));
+      const where = recovery.recoveredTo || 'previous';
+      throw new Error(`installed ${res.version} but activating it failed (kept ${where}): ${err?.message || err}`);
     }
     latestInfo = null;
     await pushChanged();
@@ -453,14 +513,9 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     try {
       await reloadHost();
     } catch (err) {
-      const revertTo = res.previous?.source === 'snapshot' ? res.previous.version : 'vendor';
-      try {
-        await upstream.activate(revertTo);
-        await reloadHost();
-      } catch {
-        // ignore
-      }
-      throw new Error(`activating ${res.version} failed (kept previous): ${err?.message || err}`);
+      const recovery = await recoverUpstream(res.previous, err?.message || String(err));
+      const where = recovery.recoveredTo || 'previous';
+      throw new Error(`activating ${res.version} failed (kept ${where}): ${err?.message || err}`);
     }
     latestInfo = null;
     await pushChanged();
@@ -481,11 +536,20 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   }
 
   function writeGatewayFile(info) {
-    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     const file = join(dataDir, GATEWAY_FILE);
     const tmp = `${file}.tmp-${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify({ ...info, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8');
+    // 文件里是本地访问令牌：和其他凭据一样收紧到 0600（不靠 dataDir 0700 兜底）
+    writeFileSync(tmp, `${JSON.stringify({ ...info, updatedAt: new Date().toISOString() }, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600
+    });
     renameSync(tmp, file);
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // 某些文件系统不允许 chmod，忽略
+    }
   }
 
   async function startGateway() {

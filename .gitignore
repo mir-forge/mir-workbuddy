@@ -4,6 +4,7 @@ node_modules/
 coverage/
 tmp/
 dist/
+.build-tmp/
 main.js
 main.js.map
 main-main.js

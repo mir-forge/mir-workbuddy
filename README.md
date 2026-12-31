@@ -39,7 +39,12 @@ MIR 插件主进程（Electron 主进程内）
    npm install
    npm run build
    ```
-2. MIR → 左栏 **插件与市场** → 「从文件夹安装」→ 选本仓库目录；或把本仓库推到 `github.com/mir-forge/mir-workbuddy` 后走插件市场 / 「从 Git 仓库安装」。
+2. 安装到 MIR（三选一）：
+   - **插件市场**：左栏 **插件与市场** → 「插件市场」→ 搜 `WorkBuddy` → 安装；
+   - **从 Git 仓库安装**：左栏 **插件与市场** → 「从 Git 仓库安装」→ `https://github.com/mir-forge/mir-workbuddy`；
+   - **从文件夹安装**（开发期）：左栏 **插件与市场** → 「从文件夹安装」→ 选本仓库目录。
+
+   仓库地址：<https://github.com/mir-forge/mir-workbuddy>
 3. 启用插件后，左侧栏出现 **WorkBuddy** 面板。
 
 > 运行环境：**MIR ≥ 0.3.37**；插件主进程跑在 Electron 主进程（Node 22），**零运行时 npm 依赖**（上游 `index.mjs` 只用 `node:crypto/fs/os/path/zlib`）。

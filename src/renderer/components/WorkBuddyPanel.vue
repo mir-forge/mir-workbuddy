@@ -144,7 +144,7 @@
           </p>
 
           <template v-if="state.models.length">
-            <p v-if="!modelGroups.grouped" class="wb-line wb-dim">{{ t('modelsGroupHint') }}</p>
+            <p v-if="groupHintKey" class="wb-line wb-dim">{{ t(groupHintKey) }}</p>
             <p v-if="freeOnlyFiltered" class="wb-line wb-dim">{{ t('modelsFreeOnlyFiltered') }}</p>
             <template v-for="sec in modelSections" :key="sec.key">
               <h4 v-if="sec.title" class="wb-subh">{{ sec.title }}</h4>
@@ -268,7 +268,7 @@
           <ul v-if="state.upstream.snapshots.length" class="wb-list">
             <li v-for="s in state.upstream.snapshots" :key="s.version" class="wb-row">
               <span class="wb-check-main">
-                <span class="wb-check-title">v{{ s.version }} <span class="wb-dim">{{ s.lines ? s.lines + ' 行' : '' }}</span></span>
+                <span class="wb-check-title">v{{ s.version }} <span class="wb-dim">{{ s.lines ? t('snapshotLines', { lines: s.lines }) : '' }}</span></span>
                 <span class="wb-check-desc">{{ formatTime(s.installedAt) }}</span>
               </span>
               <span v-if="s.active" class="wb-row-state on">{{ t('upstreamActiveTag') }}</span>
@@ -302,7 +302,8 @@ import {
   localizeUsagePlan,
   localizeWindowName,
   localizeCreditDisplay,
-  localizeCheckinMessage
+  localizeCheckinMessage,
+  modelsGroupHintKey
 } from '../i18n';
 import { groupModelsByFree } from '../../shared/models.js';
 import { applyHarnessModels, unwireHarnessModels } from '../harness';
@@ -416,17 +417,32 @@ const loginInstructionText = computed(
 
 const modelGroups = computed(() => groupModelsByFree(state.models || []));
 
+const freeOnlyActive = computed(() => state.options?.free_only === true);
+
 const modelSections = computed(() => {
   const groups = modelGroups.value;
   if (!groups.grouped) return [{ key: 'all', title: '', models: groups.models }];
-  return [
-    { key: 'free', title: t('modelsFreeGroup', { count: groups.free.length }), models: groups.free },
-    { key: 'paid', title: t('modelsPaidGroup', { count: groups.paid.length }), models: groups.paid }
+  const sections = [
+    { key: 'free', title: t('modelsFreeGroup', { count: groups.free.length }), models: groups.free }
   ];
+  // 「仅免费模型」开启时收费模型不再展示（确实有收费模型被隐藏时才算过滤）
+  if (!freeOnlyActive.value) {
+    sections.push({ key: 'paid', title: t('modelsPaidGroup', { count: groups.paid.length }), models: groups.paid });
+  }
+  return sections;
 });
 
 const freeOnlyFiltered = computed(
-  () => state.options?.free_only === true && modelGroups.value.grouped && modelGroups.value.paid.length === 0
+  () => freeOnlyActive.value && modelGroups.value.grouped && modelGroups.value.paid.length > 0
+);
+
+const groupHintKey = computed(() =>
+  modelsGroupHintKey({
+    signedIn: state.signedIn,
+    live: Boolean(state.live),
+    liveError: state.liveError,
+    grouped: modelGroups.value.grouped
+  })
 );
 
 const selectedSet = computed(() => new Set(state.selected || []));
@@ -726,8 +742,12 @@ function checkinText(res) {
     return t('checkinClaimedPlain');
   }
   if (outcome === 'done') return t('checkinDone');
-  if (outcome === 'ineligible') return message ? `${t('checkinIneligible')}：${message}` : t('checkinIneligible');
-  if (outcome === 'inactive') return message ? `${t('checkinInactive')}：${message}` : t('checkinInactive');
+  if (outcome === 'ineligible') {
+    return message ? t('checkinWithDetail', { label: t('checkinIneligible'), message }) : t('checkinIneligible');
+  }
+  if (outcome === 'inactive') {
+    return message ? t('checkinWithDetail', { label: t('checkinInactive'), message }) : t('checkinInactive');
+  }
   return t('checkinFailed', { message: message || t('checkinFailedUnknown') });
 }
 

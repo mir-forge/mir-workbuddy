@@ -421,7 +421,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       // ignore
     }
     loginAbort = null;
-    authStore.setAuth({ type: 'api', key: value, accountId: 'API Key' });
+    authStore.setAuth({ type: 'api', key: value });
     login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
     modelCache = null;
     log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(authStore.getAuth())}`);

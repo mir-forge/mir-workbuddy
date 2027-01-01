@@ -125,6 +125,10 @@ test('authStore never leaks tokens through logs or panel-facing descriptions', a
     assert.equal(accountFingerprint(OAUTH_AUTH), accountFingerprint({ ...OAUTH_AUTH }));
     assert.notEqual(accountFingerprint(OAUTH_AUTH), 'uid-000123456');
     assert.equal(maskAccount('13800001111'), '13***1');
+    // API-key auth has no account name; legacy stored accountId must not surface as a masked string
+    const apiDesc = describeAuth({ type: 'api', key: 'sk-workbuddy-test', accountId: 'API Key' });
+    assert.equal(apiDesc.source, 'key');
+    assert.equal(apiDesc.accountId, '');
     assert.equal(sanitizeAuth({ type: 'oauth', access: 'a' }).access, 'a');
   });
 });

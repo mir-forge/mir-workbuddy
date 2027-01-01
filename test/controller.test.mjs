@@ -195,6 +195,7 @@ test('controller: api-key login persists 0600 auth, state hides the key, logout 
     assert.equal(state.signedIn, true);
     assert.equal(state.auth.type, 'api');
     assert.equal(state.auth.source, 'key');
+    assert.equal(state.auth.accountId, '', 'API-key auth must not display a masked account id like AP***y');
     const serialized = JSON.stringify(state);
     assert.ok(!serialized.includes('wb-api-key-for-test'), 'IPC state must never expose the API key');
 

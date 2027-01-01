@@ -64,7 +64,8 @@ export function describeAuth(auth) {
   return {
     type,
     source,
-    accountId: maskAccount(auth.accountId || auth.name || ''),
+    // API 密钥不是账号名，不做掩码展示（避免出现 AP***y 这类怪串）
+    accountId: type === 'api' ? '' : maskAccount(auth.accountId || auth.name || ''),
     domain: auth.domain || '',
     enterprise: Boolean(auth.enterpriseId),
     uidTail: tail(auth.uid, 4),

@@ -11,7 +11,7 @@ export const MESSAGES = {
     refresh: '刷新',
     refreshing: '刷新中…',
     riskBanner:
-      '非官方第三方客户端：基于 @magpie-community/opencode-workbuddy-auth（MIT）复用，模拟 WorkBuddy 客户端行为，可能违反服务方条款、存在账号被限流/封禁风险；仅供个人学习研究，风险自负，推荐优先使用官方 API Key。',
+      '非官方第三方客户端：基于 @magpie-community/opencode-workbuddy-auth（MIT）复用，模拟 WorkBuddy 客户端行为，可能违反服务方条款、存在账号被限流/封禁风险；仅供个人学习研究，风险自负，推荐优先使用官方 API 密钥。',
 
     connSection: '连接',
     signedIn: '已登录',
@@ -58,6 +58,8 @@ export const MESSAGES = {
     modelsFreeGroup: '免费模型（{count}）',
     modelsPaidGroup: '收费模型（{count}）',
     modelsGroupHint: '登录后显示免费 / 收费分组',
+    modelsGroupNoPrice: '当前账号未返回价格信息，暂无法区分免费 / 收费',
+    modelsGroupLiveNoPrice: '实时模型表未返回价格信息，暂无法区分免费 / 收费',
     modelsFreeOnlyFiltered: '已开启「仅免费模型」，收费模型已隐藏',
     modelUnsupported: '暂不支持',
     claudeNote: 'Claude 系模型走 Anthropic /v1/messages 协议，MIR Harness 只支持 OpenAI 兼容接口 → 暂不支持（待协议翻译）。',
@@ -71,7 +73,7 @@ export const MESSAGES = {
     wireDefaultNone: '不修改',
     wiredOk: '已接入 {count} 个模型（workbuddy/*），到 设置 → 模型与密钥 里可见',
     wiredRemoved: '（已从 Harness 配置移除 {count} 个旧条目）',
-    wiredNeedLogin: '请先登录或填写 API Key',
+    wiredNeedLogin: '请先登录或填写 API 密钥',
     wiredNeedSelection: '请至少勾选一个模型',
     wiredNeedGateway: '网关未启动，无法接入',
     wiredError: '接入失败：{error}',
@@ -91,7 +93,6 @@ export const MESSAGES = {
     usageEmpty: '没有额度窗口信息',
     usageWindowFallback: '暂无额度明细',
     usageRunsOut: '用完',
-    usageSignInExpired: '登录已失效，请重新登录',
     checkinButton: '每日签到',
     checkinRunning: '签到中…',
     checkinClaimedDetail: '签到成功（+{credit} 积分，连续 {streak} 天）',
@@ -101,6 +102,7 @@ export const MESSAGES = {
     checkinDone: '今日已签到',
     checkinIneligible: '当前账号不符合签到条件',
     checkinInactive: '签到活动未开启',
+    checkinWithDetail: '{label}：{message}',
     checkinFailed: '签到失败：{message}',
     checkinFailedUnknown: '未知错误',
     errorLine: '错误：{error}',
@@ -124,6 +126,7 @@ export const MESSAGES = {
     upstreamUseVendor: '回到内置版',
     upstreamRemove: '删除',
     upstreamActiveTag: '使用中',
+    snapshotLines: '{lines} 行',
     upstreamInstallError: '升级失败（保持原版本）：{error}',
     upstreamNote: '升级会下载 npm tarball 并校验 sha512，再实例化自检（hook 完整 + config 产出模型）后才切换；任一步失败保持旧版本。',
 
@@ -183,6 +186,8 @@ export const MESSAGES = {
     modelsFreeGroup: 'Free models ({count})',
     modelsPaidGroup: 'Paid models ({count})',
     modelsGroupHint: 'Sign in to see free / paid model groups',
+    modelsGroupNoPrice: 'This account returned no price information, so free / paid cannot be told apart',
+    modelsGroupLiveNoPrice: 'The live model list returned no price information, so free / paid cannot be told apart',
     modelsFreeOnlyFiltered: '"Free models only" is on — paid models are hidden',
     modelUnsupported: 'not supported yet',
     claudeNote: 'Claude models are served on the Anthropic Messages API (/v1/messages); MIR Harness only speaks OpenAI-compatible endpoints, so they are not supported yet.',
@@ -216,7 +221,6 @@ export const MESSAGES = {
     usageEmpty: 'No credit windows reported',
     usageWindowFallback: 'No credit details',
     usageRunsOut: 'runs out',
-    usageSignInExpired: 'Sign-in expired, please sign in again',
     checkinButton: 'Daily check-in',
     checkinRunning: 'Checking in…',
     checkinClaimedDetail: 'Checked in (+{credit} credits, {streak}-day streak)',
@@ -226,6 +230,7 @@ export const MESSAGES = {
     checkinDone: 'Already checked in today',
     checkinIneligible: 'This account is not eligible for check-in',
     checkinInactive: 'Check-in is not active',
+    checkinWithDetail: '{label}: {message}',
     checkinFailed: 'Check-in failed: {message}',
     checkinFailedUnknown: 'Unknown error',
     errorLine: 'Error: {error}',
@@ -249,6 +254,7 @@ export const MESSAGES = {
     upstreamUseVendor: 'Use bundled version',
     upstreamRemove: 'Remove',
     upstreamActiveTag: 'active',
+    snapshotLines: '{lines} lines',
     upstreamInstallError: 'Upgrade failed (kept previous version): {error}',
     upstreamNote: 'Upgrades download the npm tarball, verify sha512 and run an instantiation smoke check (hooks present + config yields models) before switching; any failure keeps the old version.',
 
@@ -399,6 +405,117 @@ const ERROR_RULES = [
   { re: /^gateway apiBase \/ apiKey is required$/i, zh: () => '缺少本地网关的 apiBase / apiKey' },
   { re: /^request body too large$/i, zh: () => '请求体过大' },
   {
+    re: /^(.+?) refused this account's sign-in \(401\)\s*(.*)$/i,
+    zh: (m) => {
+      const site = m[1];
+      let rest = String(m[2] || '').trim();
+      let whyRaw = '';
+      if (/^;/.test(rest)) {
+        const mm = /^;\s*([^.]*)\.\s*(.*)$/.exec(rest);
+        if (mm) {
+          whyRaw = mm[1].trim();
+          rest = mm[2].trim();
+        }
+      } else if (/^\./.test(rest)) {
+        rest = rest.replace(/^\.\s*/, '');
+      } else {
+        const mm = /^([^.]*)\.\s*(.*)$/.exec(rest);
+        if (mm) {
+          whyRaw = mm[1].trim();
+          rest = mm[2].trim();
+        }
+      }
+      const whyZh = /without an invalid_token challenge/i.test(whyRaw)
+        ? '无 invalid_token 质询'
+        : /refresh refused/i.test(whyRaw)
+          ? '刷新令牌被拒'
+          : /renewed refused/i.test(whyRaw)
+            ? '续期后的令牌被拒'
+            : /nothing to renew/i.test(whyRaw)
+              ? '没有可用于续期的刷新令牌'
+              : whyRaw;
+      const actionMatch = /^(.*?)(Sign in to .*)$/i.exec(rest);
+      const noteRaw = (actionMatch ? actionMatch[1] : rest).trim();
+      const actionRaw = (actionMatch ? actionMatch[2] : '').trim();
+      let actionZh = '';
+      if (/desktop again/i.test(actionRaw)) {
+        actionZh = `请在 ${site} 桌面端重新登录（magpie 会在下一次请求时读取桌面端的登录状态）`;
+      } else if (/sign in to it again in magpie/i.test(actionRaw)) {
+        actionZh = `请在 magpie 里重新登录该账号（Providers → ${site} → 该账号的 Sign in again）`;
+      } else if (/sign in to .+ again in magpie/i.test(actionRaw)) {
+        actionZh = `请在 magpie 里重新登录 ${site}`;
+      } else if (actionRaw) {
+        actionZh = actionRaw;
+      }
+      const noteZh = noteRaw
+        ? /the refresh token was not spent again/i.test(noteRaw)
+          ? '未再次消耗刷新令牌'
+          : /no refresh token was spent/i.test(noteRaw)
+            ? '未消耗刷新令牌'
+            : /the sign-in is kept/i.test(noteRaw)
+              ? '登录状态保持'
+              : noteRaw
+        : '';
+      return `${site} 拒绝了该账号的登录（401${whyZh ? `，${whyZh}` : ''}）。${noteZh ? `${noteZh}。` : ''}${actionZh}`;
+    }
+  },
+  {
+    re: /^(.+?) refused this API key \(401\)\.?\s*(.*)$/i,
+    zh: (m) => {
+      const site = m[1];
+      const tail = String(m[2] || '');
+      const at = /Check the key at ([^,\s]+)/i.exec(tail);
+      return `${site} 拒绝了该 API 密钥（401）。${at ? `请在 ${at[1]} 检查密钥，` : '请检查密钥，'}然后在 magpie 里重新添加（Providers → ${site}）。`;
+    }
+  },
+  {
+    re: /^(.+?) answered the usage read with a 401(.*)$/i,
+    zh: (m) => {
+      const site = m[1];
+      const tail = String(m[2] || '');
+      if (/without an invalid_token challenge/i.test(tail)) {
+        return `${site} 读取额度时返回 401（无 invalid_token 质询）；本次没有消耗刷新令牌，登录状态保持`;
+      }
+      if (/on the already-saved token too/i.test(tail)) {
+        return `${site} 读取额度时返回 401（已保存的令牌也同样被拒）；登录状态保持`;
+      }
+      return `${site} 读取额度时返回 401${/sign-in is kept/i.test(tail) ? '；登录状态保持' : ''}`;
+    }
+  },
+  { re: /^This check-in was blocked for security reasons/i, zh: () => '本次签到被安全风控拦截，请稍后再试' },
+  { re: /^unreadable reply\s*(.*)$/i, zh: (m) => (m[1] ? `无法解析的回复：${m[1]}` : '无法解析的回复') },
+  { re: /^uid or enterpriseID is empty$/i, zh: () => 'uid 或 enterpriseID 为空' },
+  { re: /^error (\d+):\s*(.+)$/i, zh: (m) => `错误 ${m[1]}：${localizeError(m[2])}` },
+  { re: /^error (\d+)$/i, zh: (m) => `错误 ${m[1]}` },
+  { re: /^tarball download failed:\s*HTTP\s*(\S+)$/i, zh: (m) => `tarball 下载失败（HTTP ${m[1]}）` },
+  { re: /^tarball integrity check failed\s*\((.*)\)$/i, zh: (m) => `tarball 完整性校验失败（${m[1]}）` },
+  { re: /^tarball package\.json says (.+?), expected (.+)$/i, zh: (m) => `tarball 内 package.json 版本为 ${m[1]}，期望 ${m[2]}` },
+  {
+    re: /^upstream (\S+) failed instantiation check:\s*(.*)$/i,
+    zh: (m) => `上游 ${m[1]} 实例化自检失败：${localizeError(m[2])}`
+  },
+  { re: /^registry returned (.+?), expected (.+)$/i, zh: (m) => `registry 返回版本 ${m[1]}，期望 ${m[2]}` },
+  { re: /^snapshot (\S+) is not installed$/i, zh: (m) => `快照 ${m[1]} 未安装` },
+  {
+    re: /^snapshot (\S+) is active; switch away before removing it$/i,
+    zh: (m) => `快照 ${m[1]} 正在使用中，请先切换到其他版本再删除`
+  },
+  { re: /^(.+?) answered HTTP (\S+)$/i, zh: (m) => `${m[1]} 返回 HTTP ${m[2]}` },
+  { re: /^invalid upstream version:\s*(.*)$/i, zh: (m) => `无效的上游版本：${m[1]}` },
+  { re: /^upstream index\.mjs not found:\s*(.*)$/i, zh: (m) => `未找到上游 index.mjs：${m[1]}` },
+  {
+    re: /^upstream hooks incomplete \(upstream contract changed\?\):\s*missing\s*(.*)$/i,
+    zh: (m) => `上游 hook 不完整（上游契约可能已变更）：缺少 ${m[1]}`
+  },
+  { re: /^upstream module does not export\s+(.+)$/i, zh: (m) => `上游模块未导出 ${m[1]}` },
+  { re: /^version is required$/i, zh: () => '缺少版本号' },
+  { re: /^upstream authorize\(\) returned no callback$/i, zh: () => '上游 authorize() 未返回回调信息' },
+  { re: /^login method index is required$/i, zh: () => '缺少登录方式序号' },
+  { re: /^this is an API-key method;\s*use (.+)$/i, zh: (m) => `这是 API 密钥登录方式，请改用 ${m[1]}` },
+  { re: /^fetch failed\b/i, zh: () => '网络请求失败' },
+  { re: /^timeout of (\d+)ms exceeded\.?$/i, zh: (m) => `请求超时（${m[1]}ms）` },
+  { re: /^this operation was aborted\.?$/i, zh: () => '操作已中止' },
+  {
     re: /upstream config\(\) produced no OpenAI-compatible models/i,
     zh: () => '上游配置未产出任何 OpenAI 兼容模型'
   }
@@ -416,6 +533,18 @@ export function localizeError(message) {
 }
 
 /** 登录方式自带的英文说明（上游 `authorize()` 的 instructions）→ 中文。 */
+/**
+ * 模型分组提示的文案 key（分组成功时为空串）。
+ * 按登录态 / 实时表失败 / 实时表是否命中区分，避免已登录还提示「登录后显示」。
+ */
+export function modelsGroupHintKey({ signedIn, live, liveError, grouped } = {}) {
+  if (grouped) return '';
+  if (!signedIn) return 'modelsGroupHint';
+  if (liveError) return '';
+  if (live) return 'modelsGroupLiveNoPrice';
+  return 'modelsGroupNoPrice';
+}
+
 export function localizeInstruction(text) {
   const raw = String(text ?? '').trim();
   if (!raw) return '';

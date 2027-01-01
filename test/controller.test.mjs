@@ -237,6 +237,75 @@ test('controller: usage and checkin report "not signed in" instead of failing ha
   });
 });
 
+test('controller: isolates the upstream state file per dataDir (OPENCODE_WORKBUDDY_STATE)', async () => {
+  await withController(async ({ controller, dataDir }) => {
+    assert.equal(process.env.OPENCODE_WORKBUDDY_STATE, join(dataDir, 'upstream-state.json'));
+    assert.ok(controller.getCurrent(), 'upstream must be loaded after env is set');
+    const state = await controller.getState();
+    assert.equal(state.authExpired, false);
+  });
+});
+
+test('controller: authExpired flips on signIn=expired / refused messages and clears on success or sign-in', async () => {
+  await withController(async ({ controller, ctx }) => {
+    const cur = controller.getCurrent();
+    const hooks = cur.host.hooks;
+    const origUsage = hooks.auth.usage;
+    const origCheckin = hooks.auth.checkin;
+    const origModels = hooks.provider.models;
+    const refused = "WorkBuddy refused this account's sign-in (401); it refused the refresh token too (12153: invalid_grant: refresh token revoked); not sent to WorkBuddy: this account is held signed out until it is signed in again. Sign in to it again in magpie: Providers → WorkBuddy → this account's Sign in again.";
+    try {
+      controller.loginApiKey('wb-api-key-for-expiry-test');
+      assert.equal((await controller.getState()).authExpired, false);
+      ctx.events.length = 0;
+
+      // usage 返回 signIn:'expired' → authExpired=true 且推送状态
+      hooks.auth.usage = async () => ({ error: refused, signIn: 'expired' });
+      const usage = await controller.getUsage();
+      assert.equal(usage.signIn, 'expired');
+      assert.equal((await controller.getState()).authExpired, true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.ok(
+        ctx.events.some((e) => e.channel === 'workbuddy:changed' && e.payload?.authExpired === true),
+        'expired state must be pushed to the renderer'
+      );
+
+      // 重新登录会清掉 authExpired
+      controller.loginApiKey('wb-api-key-for-expiry-test');
+      assert.equal((await controller.getState()).authExpired, false);
+
+      // checkin 返回含 held signed out 的文案 → authExpired=true
+      hooks.auth.checkin = async () => ({ outcome: 'ineligible', message: refused });
+      await controller.checkin();
+      assert.equal((await controller.getState()).authExpired, true);
+
+      // 成功签到 / 成功刷新额度（无 error）也会清掉
+      controller.loginApiKey('wb-api-key-for-expiry-test');
+      hooks.auth.checkin = async () => ({ outcome: 'claimed', credit: 1 });
+      await controller.checkin();
+      assert.equal((await controller.getState()).authExpired, false);
+
+      hooks.auth.usage = async () => ({ error: refused, signIn: 'expired' });
+      await controller.getUsage();
+      assert.equal((await controller.getState()).authExpired, true);
+      hooks.auth.usage = async () => ({ plan: 'Pro', windows: [], signIn: 'kept' });
+      await controller.getUsage();
+      assert.equal((await controller.getState()).authExpired, false);
+
+      // listModels 拿到 refused 文案 → authExpired=true
+      hooks.provider.models = async () => {
+        throw new Error(refused);
+      };
+      await controller.listModels({ live: true, force: true });
+      assert.equal((await controller.getState()).authExpired, true);
+    } finally {
+      hooks.auth.usage = origUsage;
+      hooks.auth.checkin = origCheckin;
+      hooks.provider.models = origModels;
+    }
+  });
+});
+
 test('controller: gateway reuse of the persisted port; a busy port falls back to a new one', async () => {
   // 1st boot: sticky port persisted
   const dataDir = await mkdtemp(join(tmpdir(), 'mir-workbuddy-port-'));

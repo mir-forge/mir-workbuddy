@@ -200,6 +200,28 @@ test('importUpstream busts the ESM module cache per version', async () => {
   });
 });
 
+test('importUpstream reuses the module instance for the same version/file and reloads only when it changes', async () => {
+  await withManager(async ({ manager, dataDir }) => {
+    const a = await manager.importUpstream(vendorIndex, '0.2.104');
+    const b = await manager.importUpstream(vendorIndex, '0.2.104');
+    assert.equal(a, b, 'same version and unchanged file must reuse the same module instance');
+    assert.equal(a.WorkBuddyAuthPlugin, b.WorkBuddyAuthPlugin);
+
+    // 切换快照 → 不同文件路径，必须是新实例
+    writeSnapshot(dataDir, '0.2.104', realIndexText);
+    const snapIndex = join(dataDir, 'upstream-snapshots', '0.2.104', 'index.mjs');
+    const c = await manager.importUpstream(snapIndex, '0.2.104');
+    assert.equal(typeof c.WorkBuddyAuthPlugin, 'function');
+    assert.notEqual(c.WorkBuddyAuthPlugin, a.WorkBuddyAuthPlugin, 'a snapshot must get its own module instance');
+    assert.equal(await manager.importUpstream(snapIndex, '0.2.104'), c);
+
+    // 同版本但文件内容改变（mtime + size 变）→ 必须重新 import
+    writeFileSync(snapIndex, `${realIndexText}\n// touched\n`, 'utf8');
+    const d = await manager.importUpstream(snapIndex, '0.2.104');
+    assert.notEqual(d.WorkBuddyAuthPlugin, c.WorkBuddyAuthPlugin, 'a changed file must be re-imported');
+  });
+});
+
 test('vendor LICENSE and UPSTREAM.json carry the upstream attribution', async () => {
   const license = readFileSync(join(root, 'vendor', 'upstream', 'LICENSE'), 'utf8');
   assert.match(license, /MIT License/);

@@ -58,6 +58,8 @@ test('zh-CN copy speaks Chinese for previously English labels', () => {
     assert.equal(t('modelVision'), '支持图片');
     assert.equal(t('checkinDone'), '今日已签到');
     assert.equal(t('usageWindowFallback'), '暂无额度明细');
+    assert.equal(t('authExpired'), '登录已失效，请重新登录');
+    assert.match(t('authExpiredHint'), /WorkBuddy 面板|登录方式/);
   } finally {
     setLocale(null);
   }
@@ -183,11 +185,24 @@ test('localizeError covers upstream/manager sign-in, usage, check-in, upstream a
   try {
     assert.equal(
       localizeError("WorkBuddy refused this account's sign-in (401); refresh refused. Sign in to it again in magpie: Providers → WorkBuddy → this account's Sign in again."),
-      'WorkBuddy 拒绝了该账号的登录（401，刷新令牌被拒）。请在 magpie 里重新登录该账号（Providers → WorkBuddy → 该账号的 Sign in again）'
+      'WorkBuddy 拒绝了该账号的登录（401，刷新令牌被拒）。请在 MIR 的 WorkBuddy 面板重新登录该账号'
     );
     assert.equal(
       localizeError("WorkBuddy refused this account's sign-in (401) without an invalid_token challenge. Sign in to WorkBuddy desktop again; magpie reads its sign-in on the next request."),
-      'WorkBuddy 拒绝了该账号的登录（401，无 invalid_token 质询）。请在 WorkBuddy 桌面端重新登录（magpie 会在下一次请求时读取桌面端的登录状态）'
+      'WorkBuddy 拒绝了该账号的登录（401，无 invalid_token 质询）。请在 WorkBuddy 桌面端重新登录（MIR 会在下一次请求时读取桌面端的登录状态）'
+    );
+    const heldSignedOut = localizeError(
+      "WorkBuddy refused this account's sign-in (401); it refused the refresh token too (12153: invalid_grant: refresh token revoked), first at 2027-01-01 09:49:28 +08:00; not sent to WorkBuddy: this account is held signed out until it is signed in again. Sign in to it again in magpie: Providers → WorkBuddy → this account's Sign in again."
+    );
+    assert.equal(
+      heldSignedOut,
+      'WorkBuddy 拒绝了该账号的登录（401，刷新令牌已被吊销）。该账号已被暂停使用，请在 MIR 的 WorkBuddy 面板重新登录。'
+    );
+    assert.ok(!/magpie/i.test(heldSignedOut), 'held-signed-out message must not point at magpie');
+    assert.equal(localizeError('refresh token revoked'), '刷新令牌已被吊销，请在 MIR 的 WorkBuddy 面板重新登录');
+    assert.equal(
+      localizeError('this account is held signed out until it is signed in again'),
+      '该账号已被暂停使用，请在 MIR 的 WorkBuddy 面板重新登录'
     );
     assert.equal(
       localizeError('WorkBuddy answered the usage read with a 401 without an invalid_token challenge; no refresh was spent on this read and the sign-in is kept'),
@@ -209,7 +224,7 @@ test('localizeError covers upstream/manager sign-in, usage, check-in, upstream a
     assert.equal(localizeError('error 10086'), '错误 10086');
     assert.equal(
       localizeError('WorkBuddy refused this API key (401). Check the key at https://www.workbuddy.cn/keys, then add it again in magpie: Providers → WorkBuddy.'),
-      'WorkBuddy 拒绝了该 API 密钥（401）。请在 https://www.workbuddy.cn/keys 检查密钥，然后在 magpie 里重新添加（Providers → WorkBuddy）。'
+      'WorkBuddy 拒绝了该 API 密钥（401）。请在 https://www.workbuddy.cn/keys 检查密钥，然后在 MIR 的 WorkBuddy 面板重新添加 API 密钥。'
     );
 
     // upstream / manager

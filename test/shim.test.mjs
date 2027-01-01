@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -122,6 +123,127 @@ test('client.auth.set / lock persist through the auth store and never leak token
     assert.ok(!joined.includes(renewed.access), 'access token must not appear in logs');
     assert.ok(!joined.includes(renewed.refresh), 'refresh token must not appear in logs');
     assert.ok(joined.includes('WorkBuddy') || joined.includes('token') || joined.includes('[workbuddy-upstream]'));
+  });
+});
+
+test('client.auth.lock serializes across host instances, re-reads auth from disk and uses auth.lock', async () => {
+  const mod = await import(pathToFileURL(vendorIndex).href);
+  await withTempDir(async (dir) => {
+    const storeA = createAuthStore({ dir });
+    const storeB = createAuthStore({ dir });
+    storeA.load();
+    storeB.load();
+    const opts = { mod, siteId: 'workbuddy', getOptions: () => ({}), lockTimeoutMs: 1500, lockRetryMs: 10 };
+    const hostA = await createWorkBuddyHost({ ...opts, authStore: storeA });
+    const hostB = await createWorkBuddyHost({ ...opts, authStore: storeB });
+
+    // 外部（另一个实例）写入新的 auth：锁回调里必须拿到磁盘最新值
+    await hostB.client.auth.set({
+      path: { id: 'workbuddy' },
+      body: { type: 'oauth', access: 'access-from-host-b', refresh: 'refresh-from-host-b', expires: Date.now() + 3600_000, accountId: 'tester' }
+    });
+    let seen = null;
+    await hostA.client.auth.lock({ path: { id: 'workbuddy' } }, async (stored) => {
+      seen = stored;
+    });
+    assert.equal(seen.access, 'access-from-host-b', 'lock callback must read the latest auth from disk');
+
+    // 两个 host 实例并发 lock 必须串行
+    const events = [];
+    let active = 0;
+    let maxActive = 0;
+    const run = (name, host) =>
+      host.client.auth.lock({ path: { id: 'workbuddy' } }, async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        events.push(`start:${name}`);
+        assert.ok(existsSync(join(dir, 'auth.lock')), 'auth.lock must exist while the lock is held');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        events.push(`end:${name}`);
+        active -= 1;
+      });
+    const p1 = run('A', hostA);
+    const p2 = run('B', hostB);
+    await Promise.all([p1, p2]);
+    assert.equal(maxActive, 1, 'two host instances in one process must be serialized');
+    assert.deepEqual(events, ['start:A', 'end:A', 'start:B', 'end:B']);
+    assert.equal(existsSync(join(dir, 'auth.lock')), false, 'auth.lock must be released after the lock');
+  });
+});
+
+test('client.auth.lock waits on a foreign auth.lock, degrades after timeout and takes over stale locks', async () => {
+  const mod = await import(pathToFileURL(vendorIndex).href);
+  await withTempDir(async (dir) => {
+    const warnings = [];
+    const logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (...args) => warnings.push(args.join(' '))
+    };
+    const authStore = createAuthStore({ dir });
+    authStore.load();
+    const host = await createWorkBuddyHost({
+      mod,
+      siteId: 'workbuddy',
+      authStore,
+      getOptions: () => ({}),
+      logger,
+      lockTimeoutMs: 120,
+      lockRetryMs: 20,
+      lockStaleMs: 5000
+    });
+    const lockPath = join(dir, 'auth.lock');
+    writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'foreign-owner', at: Date.now() }), { encoding: 'utf8', mode: 0o600 });
+
+    const started = Date.now();
+    let ran = false;
+    await host.client.auth.lock({ path: { id: 'workbuddy' } }, async () => {
+      ran = true;
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(ran, true, 'a busy foreign lock must not block the sign-in: degrade and run fn');
+    assert.ok(elapsed >= 100, `expected to wait before degrading (waited ${elapsed}ms)`);
+    assert.ok(warnings.some((line) => /auth\.lock/.test(line)), 'degrading must be logged');
+    assert.equal(existsSync(lockPath), true, 'a foreign lock file must not be deleted');
+
+    // 过期锁：接管并正常释放
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, old, old);
+    await host.client.auth.lock({ path: { id: 'workbuddy' } }, async () => {});
+    assert.equal(existsSync(lockPath), false, 'a stale lock must be taken over and released');
+  });
+});
+
+test('client.app.log appends redacted timestamped lines to upstream.log and caps its size', async () => {
+  const mod = await import(pathToFileURL(vendorIndex).href);
+  await withTempDir(async (dir) => {
+    const authStore = createAuthStore({ dir });
+    authStore.load();
+    const host = await createWorkBuddyHost({ mod, siteId: 'workbuddy', authStore, getOptions: () => ({}) });
+    const secret = 'super-secret-token-value-1234567890';
+    await host.client.app.log({
+      body: { service: 'workbuddy', level: 'info', message: `renewed the WorkBuddy sign-in: a new access token (Bearer ${secret})` }
+    });
+    await host.client.app.log({
+      body: { service: 'workbuddy', level: 'error', message: 'saving the renewed WorkBuddy sign-in: disk full; tried again at its next use' }
+    });
+    await host.client.app.log({
+      body: { service: 'workbuddy', level: 'warn', message: 'it refused the refresh token too (12153: invalid_grant: refresh token revoked)' }
+    });
+    const logFile = join(dir, 'upstream.log');
+    const text = readFileSync(logFile, 'utf8');
+    assert.ok(text.includes('renewed the WorkBuddy sign-in'));
+    assert.ok(text.includes('saving the renewed WorkBuddy sign-in'));
+    assert.ok(text.includes('refused the refresh token'));
+    assert.ok(!text.includes(secret), 'upstream.log must never contain token plaintext');
+    assert.match(text, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/m, 'each line must carry a timestamp');
+    assert.equal(statSync(logFile).mode & 0o777, 0o600, 'upstream.log must be 0600');
+
+    // 超过 200KB 上限后滚动裁剪，保留最新行
+    writeFileSync(logFile, 'x'.repeat(210 * 1024), 'utf8');
+    await host.client.app.log({ body: { level: 'info', message: 'renewed after rotation' } });
+    assert.ok(statSync(logFile).size <= 200 * 1024, 'upstream.log must stay under 200KB');
+    assert.ok(readFileSync(logFile, 'utf8').includes('renewed after rotation'));
   });
 });
 

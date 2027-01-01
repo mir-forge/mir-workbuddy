@@ -7,12 +7,14 @@
  *   <dataDir>/upstream-snapshots/<version>/ 运行时下载的快照（index.mjs / package.json / meta.json）
  *   <dataDir>/upstream-active.json          { "version": "0.2.104" } 或 { "version": null }（= vendor）
  *
- * 切换后必须重载上游模块：ESM 的 import 缓存按 URL 命中，所以用 `?v=<version>&t=<ts>` 绕过。
+ * 切换后必须重载上游模块：ESM 的 import 缓存按 URL 命中。这里按 `indexFile + version`
+ * 缓存同一模块实例——同一版本只 import 一次（保住上游进程内的去重表 / 状态机），
+ * 只有版本或文件本身（mtime/size）真的变了才换新 URL 重新 import。
  * 失败保护：下载 / 校验 / 实例化（拿 hook + config 产出模型）任一步失败 → 保持旧版本不变。
  */
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import {
@@ -165,10 +167,38 @@ export function createUpstreamManager({ pluginDir, dataDir, fetchImpl, verifyMod
     };
   }
 
-  /** 带上版本查询串的动态 import（绕过 ESM 模块缓存）。 */
+  const moduleCache = new Map(); // indexFile -> { version, signature, promise }
+
+  function fileSignature(indexFile) {
+    try {
+      const st = statSync(indexFile);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * 动态 import 上游模块，按 `indexFile + version`（+ 文件 mtime/size）复用同一实例。
+   * 每次 `?t=Date.now()` 会得到全新模块实例，把上游的 renewing / renewed /
+   * refusedRefresh / unsavedSignIns / STATE 全部重置，等于丢失去重表。
+   */
   async function importUpstream(indexFile, version) {
-    const url = `${pathToFileURL(indexFile).href}?v=${encodeURIComponent(String(version || '0'))}&t=${Date.now()}`;
-    return import(url);
+    const key = resolvePath(indexFile);
+    const ver = String(version || '0');
+    const signature = fileSignature(key);
+    const cached = moduleCache.get(key);
+    if (cached && cached.version === ver && cached.signature === signature) {
+      return cached.promise;
+    }
+    const url = `${pathToFileURL(key).href}?v=${encodeURIComponent(ver)}${signature ? `&m=${encodeURIComponent(signature)}` : ''}`;
+    const entry = { version: ver, signature, promise: null };
+    entry.promise = import(url).catch((err) => {
+      if (moduleCache.get(key) === entry) moduleCache.delete(key);
+      throw err;
+    });
+    moduleCache.set(key, entry);
+    return entry.promise;
   }
 
   /** 依次尝试 npmjs / npmmirror，取版本元数据。 */

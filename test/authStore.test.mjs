@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -58,6 +58,35 @@ test('authStore writes auth.json with mode 0600, reads it back and clears it', a
     assert.equal(store2.getAuth(), null);
     assert.equal(existsSync(file), false, 'auth.json must be removed on logout');
     assert.equal(createAuthStore({ dir }).load(), null);
+  });
+});
+
+test('authStore.getAuth re-reads auth.json when another process writes or deletes it', async () => {
+  await withTempDir(async (dir) => {
+    const store = createAuthStore({ dir });
+    store.load();
+    store.setAuth(OAUTH_AUTH);
+    assert.equal(store.getAuth().access, OAUTH_AUTH.access);
+
+    // 外部写入（另一个进程 / 另一个 store 实例）：mtime 与内容都变了
+    const external = {
+      type: 'oauth',
+      access: 'ACCESS-TOKEN-v2-external-9999',
+      refresh: 'REFRESH-TOKEN-v2-external-8888',
+      expires: 1_900_000_000_000,
+      uid: 'uid-000123456',
+      accountId: 'Zhang San',
+      source: 'browser'
+    };
+    const file = join(dir, 'auth.json');
+    writeFileSync(file, JSON.stringify({ version: 1, auth: external, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+    assert.equal(store.getAuth().access, external.access, 'getAuth must pick up the externally written auth');
+    assert.equal(store.getAuth().refresh, external.refresh);
+
+    // 外部删除 → 视为未登录
+    await rm(file, { force: true });
+    assert.equal(store.getAuth(), null, 'a deleted auth.json must be treated as signed out');
+    assert.equal(store.getRaw(), null);
   });
 });
 

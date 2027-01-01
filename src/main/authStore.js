@@ -128,6 +128,7 @@ export function createAuthStore({ dir, logger } = {}) {
   };
   let state = null; // { version, auth, updatedAt }
   let loaded = false;
+  let diskSig = null; // 上次读盘时的签名（mtimeMs + size），用于发现外部写入 / 删除
 
   function ensureDir() {
     mkdirSync(dir, { recursive: true, mode: DIR_MODE });
@@ -135,6 +136,26 @@ export function createAuthStore({ dir, logger } = {}) {
       chmodSync(dir, DIR_MODE);
     } catch {
       // 目录权限在部分文件系统上不允许改，忽略
+    }
+  }
+
+  function statSignature() {
+    try {
+      const st = statSync(file);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function tightenMode() {
+    try {
+      if (existsSync(file)) {
+        const mode = statSync(file).mode & 0o777;
+        if (mode !== FILE_MODE) chmodSync(file, FILE_MODE);
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -151,19 +172,33 @@ export function createAuthStore({ dir, logger } = {}) {
     }
   }
 
-  function load() {
-    ensureDir();
+  /**
+   * 每次读取都按 stat 签名判断磁盘是否被别的进程 / 上游自己改过。
+   * 只读内存会让上游为跨进程安全准备的「锁内重读 / 拒绝后重读 / savedElsewhere」
+   * 全部失效，所以这里必须在 mtimeMs 或 size 变化时重新读盘。
+   */
+  function refreshFromDisk({ force = false } = {}) {
+    const sig = statSignature();
+    if (!force && loaded && sig === diskSig) return state;
+    if (sig === null) {
+      // 文件不存在 = 已登出
+      state = null;
+      loaded = true;
+      diskSig = null;
+      return null;
+    }
     state = readFileSafe();
     loaded = true;
-    // 已存在的文件如果是宽权限，收紧到 0600
-    try {
-      if (existsSync(file)) {
-        const mode = statSync(file).mode & 0o777;
-        if (mode !== FILE_MODE) chmodSync(file, FILE_MODE);
-      }
-    } catch {
-      // ignore
-    }
+    diskSig = sig;
+    tightenMode();
+    return state;
+  }
+
+  function load() {
+    ensureDir();
+    loaded = false;
+    diskSig = undefined;
+    refreshFromDisk({ force: true });
     return state?.auth ?? null;
   }
 
@@ -178,15 +213,24 @@ export function createAuthStore({ dir, logger } = {}) {
     } catch {
       // ignore
     }
+    diskSig = statSignature();
+  }
+
+  function syncFromDisk() {
+    if (!loaded) {
+      load();
+      return;
+    }
+    refreshFromDisk();
   }
 
   function getAuth() {
-    if (!loaded) load();
+    syncFromDisk();
     return state?.auth ?? null;
   }
 
   function getRaw() {
-    if (!loaded) load();
+    syncFromDisk();
     return state;
   }
 
@@ -202,7 +246,7 @@ export function createAuthStore({ dir, logger } = {}) {
 
   /** 合并更新（上游续期时给的是完整对象，这里仍按字段覆盖，保留 source 等宿主侧标记）。 */
   function patchAuth(patch) {
-    if (!loaded) load();
+    syncFromDisk();
     const prev = state?.auth ?? {};
     return setAuth({ ...prev, ...(patch && typeof patch === 'object' ? patch : {}) });
   }
@@ -210,6 +254,7 @@ export function createAuthStore({ dir, logger } = {}) {
   function clear() {
     loaded = true;
     state = null;
+    diskSig = null;
     try {
       if (existsSync(file)) rmSync(file, { force: true });
     } catch (err) {

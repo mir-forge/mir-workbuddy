@@ -4,6 +4,9 @@
  * 插件持久化的一切都在 `<MIR userData>/plugin-data/mir-workbuddy`（覆盖：`MIR_WORKBUDDY_DATA_DIR`）：
  *
  *   auth.json                   WorkBuddy 登录凭据（0600，绝不进备份 / 日志）
+ *   auth.lock                   续期用的跨进程互斥文件锁（wx 创建，带过期兜底）
+ *   upstream.log                上游日志（脱敏、带时间戳、限长 200KB；不含 token 明文）
+ *   upstream-state.json         上游的失效登录 / 上下文状态（隔离自 magpie 默认 state.json）
  *   gateway.json                本地网关端口与本地 apiKey
  *   upstream-active.json        当前激活的上游快照（缺省 = vendor 内置）
  *   upstream-snapshots/<ver>/   运行时下载的上游版本快照（index.mjs / package.json / meta.json）

@@ -112,6 +112,10 @@
   background: #34d399;
 }
 
+.wb-dot.expired {
+  background: #f87171;
+}
+
 .wb-actions {
   display: flex;
   flex-wrap: wrap;

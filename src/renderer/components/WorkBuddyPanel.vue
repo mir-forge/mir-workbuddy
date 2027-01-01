@@ -18,14 +18,15 @@
           <h3 class="wb-h">{{ t('connSection') }}</h3>
 
           <p class="wb-line">
-            <span class="wb-dot" :class="{ on: state.signedIn }"></span>
-            <span>{{ state.signedIn ? t('signedIn') : t('notSignedIn') }}</span>
+            <span class="wb-dot" :class="{ on: state.signedIn && !state.authExpired, expired: state.authExpired }"></span>
+            <span>{{ connText }}</span>
             <template v-if="state.signedIn && state.auth">
               <span class="wb-dim"> · {{ accountLine }}</span>
               <span class="wb-dim"> · {{ t('accountSource' + cap(state.auth.source)) }}</span>
             </template>
           </p>
-          <p v-if="!state.signedIn" class="wb-line wb-dim">{{ t('signInHint') }}</p>
+          <p v-if="state.authExpired" class="wb-line wb-error">{{ t('authExpiredHint') }}</p>
+          <p v-else-if="!state.signedIn" class="wb-line wb-dim">{{ t('signInHint') }}</p>
 
           <!-- sign-in pending -->
           <div v-if="state.login && state.login.pending" class="wb-pending">
@@ -312,6 +313,7 @@ import { ensureHarnessWiring } from '../sync';
 const state = reactive({
   loaded: false,
   signedIn: false,
+  authExpired: false,
   auth: null,
   login: { pending: false, url: '', instructions: '', error: '', sameAccount: false },
   methods: [],
@@ -379,6 +381,11 @@ const headerHint = computed(() => {
   if (state.error) return localizeError(state.error);
   if (!state.gateway?.running) return t('gatewayDown');
   return `${state.gateway.apiBase}`;
+});
+
+const connText = computed(() => {
+  if (state.authExpired) return t('authExpired');
+  return state.signedIn ? t('signedIn') : t('notSignedIn');
 });
 
 const accountLine = computed(() => {

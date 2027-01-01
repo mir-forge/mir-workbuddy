@@ -52,6 +52,10 @@ export function authFromSignIn(result) {
 
 export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } = {}) {
   if (!dataDir || !pluginDir) throw new Error('controller requires dataDir and pluginDir');
+  // 上游把「被拒绝 / 已失效」的登录记在 OPENCODE_WORKBUDDY_STATE 指向的 state 文件里。
+  // 不设就会和 magpie / OpenCode 共用默认的 state.json（MIR 写的 invalid 标记会被覆盖），
+  // 必须在 import 上游模块之前设置，host 加载与 verifyUpstreamModule 自检两条路径都靠它生效。
+  process.env.OPENCODE_WORKBUDDY_STATE = join(dataDir, 'upstream-state.json');
   const log = {
     info: logger?.info?.bind(logger) ?? (() => {}),
     warn: logger?.warn?.bind(logger) ?? (() => {}),
@@ -71,6 +75,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   let loginSeq = 0;
   let latestInfo = null;
   let modelCache = null;
+  let authExpired = false;
   let current = null; // { host, provider, staticModels, staticUnsupported, info }
   let gateway = null;
   let gatewayInfo = { port: 0, apiKey: '' };
@@ -100,6 +105,33 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     kv.set('options', options);
     modelCache = null;
     return options;
+  }
+
+  // ---- 登录失效态 ----------------------------------------------------------------
+
+  const AUTH_EXPIRED_TEXTRE = /held signed out|refused this account's sign-in/i;
+
+  function looksAuthExpired(value) {
+    if (!value) return false;
+    if (typeof value === 'string') return AUTH_EXPIRED_TEXTRE.test(value);
+    if (typeof value === 'object') {
+      if (value.signIn === 'expired') return true;
+      if (typeof value.error === 'string' && AUTH_EXPIRED_TEXTRE.test(value.error)) return true;
+      if (typeof value.message === 'string' && AUTH_EXPIRED_TEXTRE.test(value.message)) return true;
+    }
+    return false;
+  }
+
+  function setAuthExpired(next) {
+    const value = Boolean(next);
+    if (authExpired === value) return;
+    authExpired = value;
+    if (value) log.warn('[mir-workbuddy] account sign-in is expired / held signed out; a new sign-in is required');
+    void pushChanged();
+  }
+
+  function clearAuthExpired() {
+    authExpired = false;
   }
 
   // ---- 上游模块加载 --------------------------------------------------------------
@@ -219,6 +251,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       } catch (err) {
         liveError = redactLogText(err?.message || String(err));
         log.warn(`[mir-workbuddy] live model list failed: ${liveError}`);
+        if (looksAuthExpired(liveError)) setAuthExpired(true);
       }
     }
 
@@ -353,6 +386,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
             sameAccount = false;
           }
           authStore.setAuth(next);
+          clearAuthExpired();
           login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null, sameAccount };
           modelCache = null;
           log.info(`[mir-workbuddy] signed in: ${authLogLine(authStore.getAuth())}`);
@@ -422,6 +456,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     }
     loginAbort = null;
     authStore.setAuth({ type: 'api', key: value });
+    clearAuthExpired();
     login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
     modelCache = null;
     log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(authStore.getAuth())}`);
@@ -438,6 +473,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     loginAbort = null;
     login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
     authStore.clear();
+    clearAuthExpired();
     modelCache = null;
     log.info('[mir-workbuddy] signed out');
     return { ok: true, signedIn: false };
@@ -451,22 +487,30 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     if (typeof hooks.auth.usage !== 'function') return { error: 'upstream has no usage hook', signIn: 'kept' };
     const auth = authStore.getAuth();
     if (!auth) return { error: 'not signed in', signIn: 'kept' };
+    let result;
     try {
-      return await hooks.auth.usage(cur.host.getAuth, cur.provider, { timed: false });
+      result = await hooks.auth.usage(cur.host.getAuth, cur.provider, { timed: false });
     } catch (err) {
-      return { error: redactLogText(err?.message || String(err)), signIn: 'kept' };
+      result = { error: redactLogText(err?.message || String(err)), signIn: 'kept' };
     }
+    if (looksAuthExpired(result)) setAuthExpired(true);
+    else if (result && !result.error && result.signIn !== 'expired') setAuthExpired(false);
+    return result;
   }
 
   async function checkin() {
     const cur = requireCurrent();
     const hooks = cur.host.hooks;
     if (typeof hooks.auth.checkin !== 'function') return { outcome: 'failed', message: 'upstream has no checkin hook' };
+    let result;
     try {
-      return await hooks.auth.checkin(cur.host.getAuth);
+      result = await hooks.auth.checkin(cur.host.getAuth);
     } catch (err) {
-      return { outcome: 'failed', message: redactLogText(err?.message || String(err)) };
+      result = { outcome: 'failed', message: redactLogText(err?.message || String(err)) };
     }
+    if (looksAuthExpired(result)) setAuthExpired(true);
+    else if (result && (result.outcome === 'claimed' || result.outcome === 'done')) setAuthExpired(false);
+    return result;
   }
 
   // ---- 上游升级 -----------------------------------------------------------------
@@ -621,6 +665,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return {
       site: SITE_ID,
       signedIn: Boolean(auth),
+      authExpired: Boolean(authExpired),
       auth: describeAuth(auth),
       login: { ...login },
       methods: cur ? listMethods() : [],

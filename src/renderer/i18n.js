@@ -16,6 +16,8 @@ export const MESSAGES = {
     connSection: '连接',
     signedIn: '已登录',
     notSignedIn: '未登录',
+    authExpired: '登录已失效，请重新登录',
+    authExpiredHint: 'WorkBuddy 已吊销该账号的登录状态，请使用下面的登录方式重新登录。',
     signInHint: '尚未登录 WorkBuddy。选一种方式登录后即可拉取模型。',
     loginBrowser: '浏览器登录',
     loginDesktop: '桌面端签入',
@@ -144,6 +146,8 @@ export const MESSAGES = {
     connSection: 'Connection',
     signedIn: 'Signed in',
     notSignedIn: 'Not signed in',
+    authExpired: 'Sign-in expired — sign in again',
+    authExpiredHint: 'WorkBuddy revoked this account\'s sign-in. Sign in again with one of the methods below.',
     signInHint: 'Not signed in to WorkBuddy yet. Pick a method to sign in and load models.',
     loginBrowser: 'Browser sign-in',
     loginDesktop: 'Desktop sign-in',
@@ -405,6 +409,24 @@ const ERROR_RULES = [
   { re: /^gateway apiBase \/ apiKey is required$/i, zh: () => '缺少本地网关的 apiBase / apiKey' },
   { re: /^request body too large$/i, zh: () => '请求体过大' },
   {
+    // 账号级吊销 / 被 held signed out：整段话转中文，并明确指向 MIR 的 WorkBuddy 面板
+    re: /^(.+?) refused this account's sign-in \(401\)[\s\S]*held signed out/i,
+    zh: (m, text) => {
+      const site = m[1];
+      const whyZh = /refresh token revoked|invalid_grant/i.test(text)
+        ? '刷新令牌已被吊销'
+        : /refused the refresh token/i.test(text)
+          ? '刷新令牌被拒'
+          : /renewed refused/i.test(text)
+            ? '续期后的令牌被拒'
+            : '';
+      const actionZh = /desktop again/i.test(text)
+        ? `请在 ${site} 桌面端重新登录（MIR 会在下一次请求时读取桌面端的登录状态）`
+        : '请在 MIR 的 WorkBuddy 面板重新登录';
+      return `${site} 拒绝了该账号的登录（401${whyZh ? `，${whyZh}` : ''}）。该账号已被暂停使用，${actionZh}。`;
+    }
+  },
+  {
     re: /^(.+?) refused this account's sign-in \(401\)\s*(.*)$/i,
     zh: (m) => {
       const site = m[1];
@@ -427,23 +449,25 @@ const ERROR_RULES = [
       }
       const whyZh = /without an invalid_token challenge/i.test(whyRaw)
         ? '无 invalid_token 质询'
-        : /refresh refused/i.test(whyRaw)
-          ? '刷新令牌被拒'
-          : /renewed refused/i.test(whyRaw)
-            ? '续期后的令牌被拒'
-            : /nothing to renew/i.test(whyRaw)
-              ? '没有可用于续期的刷新令牌'
-              : whyRaw;
+        : /refresh token revoked|invalid_grant/i.test(whyRaw)
+          ? '刷新令牌已被吊销'
+          : /refresh refused/i.test(whyRaw)
+            ? '刷新令牌被拒'
+            : /renewed refused/i.test(whyRaw)
+              ? '续期后的令牌被拒'
+              : /nothing to renew/i.test(whyRaw)
+                ? '没有可用于续期的刷新令牌'
+                : whyRaw;
       const actionMatch = /^(.*?)(Sign in to .*)$/i.exec(rest);
       const noteRaw = (actionMatch ? actionMatch[1] : rest).trim();
       const actionRaw = (actionMatch ? actionMatch[2] : '').trim();
       let actionZh = '';
       if (/desktop again/i.test(actionRaw)) {
-        actionZh = `请在 ${site} 桌面端重新登录（magpie 会在下一次请求时读取桌面端的登录状态）`;
+        actionZh = `请在 ${site} 桌面端重新登录（MIR 会在下一次请求时读取桌面端的登录状态）`;
       } else if (/sign in to it again in magpie/i.test(actionRaw)) {
-        actionZh = `请在 magpie 里重新登录该账号（Providers → ${site} → 该账号的 Sign in again）`;
+        actionZh = '请在 MIR 的 WorkBuddy 面板重新登录该账号';
       } else if (/sign in to .+ again in magpie/i.test(actionRaw)) {
-        actionZh = `请在 magpie 里重新登录 ${site}`;
+        actionZh = `请在 MIR 的 WorkBuddy 面板重新登录 ${site}`;
       } else if (actionRaw) {
         actionZh = actionRaw;
       }
@@ -454,7 +478,9 @@ const ERROR_RULES = [
             ? '未消耗刷新令牌'
             : /the sign-in is kept/i.test(noteRaw)
               ? '登录状态保持'
-              : noteRaw
+              : /held signed out/i.test(noteRaw)
+                ? '该账号已被暂停使用'
+                : noteRaw
         : '';
       return `${site} 拒绝了该账号的登录（401${whyZh ? `，${whyZh}` : ''}）。${noteZh ? `${noteZh}。` : ''}${actionZh}`;
     }
@@ -465,7 +491,7 @@ const ERROR_RULES = [
       const site = m[1];
       const tail = String(m[2] || '');
       const at = /Check the key at ([^,\s]+)/i.exec(tail);
-      return `${site} 拒绝了该 API 密钥（401）。${at ? `请在 ${at[1]} 检查密钥，` : '请检查密钥，'}然后在 magpie 里重新添加（Providers → ${site}）。`;
+      return `${site} 拒绝了该 API 密钥（401）。${at ? `请在 ${at[1]} 检查密钥，` : '请检查密钥，'}然后在 MIR 的 WorkBuddy 面板重新添加 API 密钥。`;
     }
   },
   {
@@ -518,6 +544,18 @@ const ERROR_RULES = [
   {
     re: /upstream config\(\) produced no OpenAI-compatible models/i,
     zh: () => '上游配置未产出任何 OpenAI 兼容模型'
+  },
+  {
+    re: /held signed out/i,
+    zh: () => '该账号已被暂停使用，请在 MIR 的 WorkBuddy 面板重新登录'
+  },
+  {
+    re: /refresh token revoked|invalid_grant/i,
+    zh: () => '刷新令牌已被吊销，请在 MIR 的 WorkBuddy 面板重新登录'
+  },
+  {
+    re: /refused this account's sign-in \(401\)/i,
+    zh: () => 'WorkBuddy 拒绝了该账号的登录（401），请在 MIR 的 WorkBuddy 面板重新登录'
   }
 ];
 

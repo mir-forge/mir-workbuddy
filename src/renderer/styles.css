@@ -323,3 +323,54 @@
   font-size: 11px;
   color: var(--text-tertiary, #6b7280);
 }
+
+/* ---------------------------------------------------------------- accounts */
+
+.wb-acct {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.06));
+}
+
+.wb-acct:last-child {
+  border-bottom: none;
+}
+
+.wb-acct-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-acct-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-acct-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-acct-usage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 0;
+  font-size: var(--text-xs, 12px);
+}
+
+.wb-acct-actions {
+  margin: 2px 0 0;
+}
+
+.wb-acct-actions .wb-field {
+  max-width: 160px;
+}

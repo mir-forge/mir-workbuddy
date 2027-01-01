@@ -90,6 +90,75 @@ function readBody(req, limitBytes = 32 * 1024 * 1024) {
 }
 
 /**
+ * 归一化 OpenAI 风格的 usage（上游 / 客户端字段名略有差异，统一成
+ * `{ in, out, cacheRead, cacheWrite, total }`）。没有可用数字时返回 null。
+ */
+export function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const inTok = num(raw.prompt_tokens ?? raw.input_tokens);
+  const outTok = num(raw.completion_tokens ?? raw.output_tokens);
+  const cacheRead = num(raw.cache_read_input_tokens ?? raw.prompt_tokens_details?.cached_tokens ?? raw.cache_read_tokens);
+  const cacheWrite = num(raw.cache_creation_input_tokens ?? raw.cache_write_tokens);
+  const total = num(raw.total_tokens) || inTok + outTok;
+  if (!inTok && !outTok && !total) return null;
+  return { in: inTok, out: outTok, cacheRead, cacheWrite, total };
+}
+
+/**
+ * 流式 SSE 的 usage 旁路嗅探器：**只保留当前未结束的一行**与最后一个 usage 对象，
+ * 绝不缓存全文（长回答不会占内存）。喂字节或字符串均可。
+ */
+export function createSseUsageSniffer() {
+  const MAX_LINE_CHARS = 256 * 1024;
+  const decoder = new TextDecoder();
+  let buf = '';
+  let usage = null;
+
+  function feedLine(rawLine) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let json;
+    try {
+      json = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (json && typeof json.usage === 'object' && json.usage) usage = json.usage;
+  }
+
+  function feed(text) {
+    buf += String(text ?? '');
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      feedLine(line);
+    }
+    if (buf.length > MAX_LINE_CHARS) buf = '';
+  }
+
+  function feedBytes(chunk) {
+    feed(decoder.decode(chunk, { stream: true }));
+  }
+
+  function flush() {
+    feed(decoder.decode());
+    if (buf) {
+      feedLine(buf);
+      buf = '';
+    }
+  }
+
+  return { feed, feedBytes, flush, usage: () => usage };
+}
+
+/**
  * 把上游 SSE 聚合成一个非流式 chat.completion（客户端请求 stream:false 时用）。
  * 导出以便离线测试。
  */
@@ -164,8 +233,10 @@ export function aggregateSse(sseText, { model, fallbackId } = {}) {
  * @param {(opts?: {live?: boolean, force?: boolean}) => Promise<{models:object[], unsupported:object[]}>} options.listModels
  * @param {object} [options.logger]
  * @param {string} options.apiKey   本地访问令牌（同时也是 Harness 配置里的 apiKey）
+ * @param {(entry: {model:string, stream:boolean, usage:{in:number,out:number,cacheRead:number,cacheWrite:number,total:number}}) => void} [options.onUsage]
+ *        每次请求结束后回报 token 用量（旁路统计；绝不带 prompt 内容）
  */
-export function createGateway({ getHost, listModels, logger, apiKey, host = GATEWAY_HOST }) {
+export function createGateway({ getHost, listModels, logger, apiKey, onUsage, host = GATEWAY_HOST }) {
   if (typeof getHost !== 'function') throw new Error('createGateway requires getHost()');
   if (typeof listModels !== 'function') throw new Error('createGateway requires listModels()');
   const log = {
@@ -177,6 +248,18 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
   let server = null;
   let port = 0;
   let starting = null;
+
+  /** 旁路回报 token 用量：统计失败绝不能影响请求本身。 */
+  function reportUsage(model, stream, rawUsage) {
+    if (typeof onUsage !== 'function') return;
+    const usage = normalizeUsage(rawUsage);
+    if (!usage) return;
+    try {
+      onUsage({ model, stream, usage });
+    } catch (err) {
+      log.warn(`[mir-workbuddy] usage report failed: ${err?.message || err}`);
+    }
+  }
 
   function headerKey(req) {
     const raw = req.headers['authorization'] || req.headers['x-api-key'] || '';
@@ -335,6 +418,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     if (wantsStream && !isSse) {
       // 上游给了普通 JSON：原样透传
       const text = await upstream.text();
+      reportUsageFromJsonText(model.id, true, text);
       res.writeHead(200, {
         'content-type': contentType || 'application/json; charset=utf-8',
         'cache-control': 'no-store',
@@ -346,6 +430,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     // 非流式：上游给的是普通 JSON 就原样透传，是 SSE 就聚合成一个 chat.completion
     const text = await upstream.text();
     if (!isSse) {
+      reportUsageFromJsonText(model.id, false, text);
       res.writeHead(200, {
         'content-type': contentType || 'application/json; charset=utf-8',
         'cache-control': 'no-store',
@@ -356,10 +441,21 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     }
     try {
       const aggregated = aggregateSse(text, { model: model.id });
+      reportUsage(model.id, false, aggregated?.usage);
       return sendJson(res, 200, aggregated);
     } catch (err) {
       log.warn(`[mir-workbuddy] failed to aggregate upstream stream: ${err?.message || err}`);
       return openAiError(res, 502, 'WorkBuddy 返回了无法解析的流', { type: 'upstream_error' });
+    }
+  }
+
+  function reportUsageFromJsonText(model, stream, text) {
+    if (!text) return;
+    try {
+      const json = JSON.parse(text);
+      reportUsage(model, stream, json?.usage);
+    } catch {
+      // 不是 JSON：没有 usage 可统计
     }
   }
 
@@ -384,6 +480,8 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     };
     req.on('close', onClose);
     const reader = body.getReader();
+    // 旁路嗅探 usage（只保留未结束的一行 + 最后一个 usage 对象，不缓存全文）
+    const sniffer = createSseUsageSniffer();
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -391,6 +489,11 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
         if (aborted) {
           await reader.cancel().catch(() => {});
           break;
+        }
+        try {
+          sniffer.feedBytes(value);
+        } catch {
+          // 统计嗅探失败不影响转发
         }
         if (!res.write(Buffer.from(value))) {
           await new Promise((resolve) => {
@@ -411,6 +514,12 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
       log.warn(`[mir-workbuddy] stream pipe failed (${model}): ${err?.message || err}`);
     } finally {
       req.off('close', onClose);
+      try {
+        sniffer.flush();
+      } catch {
+        // ignore
+      }
+      reportUsage(model, true, sniffer.usage());
       try {
         res.end();
       } catch {

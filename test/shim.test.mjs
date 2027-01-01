@@ -5,8 +5,8 @@ import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createWorkBuddyHost, validateHooks, pickPluginFactory } from '../src/main/shim.js';
-import { createAuthStore } from '../src/main/authStore.js';
+import { authLockFileName, createWorkBuddyHost, validateHooks, pickPluginFactory } from '../src/main/shim.js';
+import { accountFingerprint, createAuthStore } from '../src/main/authStore.js';
 import { modelsFromProviderConfig } from '../src/shared/models.js';
 
 const root = resolve(fileURLToPath(import.meta.url), '..', '..');
@@ -126,7 +126,7 @@ test('client.auth.set / lock persist through the auth store and never leak token
   });
 });
 
-test('client.auth.lock serializes across host instances, re-reads auth from disk and uses auth.lock', async () => {
+test('client.auth.lock serializes across host instances, re-reads auth from disk and uses a per-account lock file', async () => {
   const mod = await import(pathToFileURL(vendorIndex).href);
   await withTempDir(async (dir) => {
     const storeA = createAuthStore({ dir });
@@ -138,10 +138,9 @@ test('client.auth.lock serializes across host instances, re-reads auth from disk
     const hostB = await createWorkBuddyHost({ ...opts, authStore: storeB });
 
     // 外部（另一个实例）写入新的 auth：锁回调里必须拿到磁盘最新值
-    await hostB.client.auth.set({
-      path: { id: 'workbuddy' },
-      body: { type: 'oauth', access: 'access-from-host-b', refresh: 'refresh-from-host-b', expires: Date.now() + 3600_000, accountId: 'tester' }
-    });
+    const bodyB = { type: 'oauth', access: 'access-from-host-b', refresh: 'refresh-from-host-b', expires: Date.now() + 3600_000, accountId: 'tester' };
+    await hostB.client.auth.set({ path: { id: 'workbuddy' }, body: bodyB });
+    const lockPath = join(dir, authLockFileName(accountFingerprint(bodyB)));
     let seen = null;
     await hostA.client.auth.lock({ path: { id: 'workbuddy' } }, async (stored) => {
       seen = stored;
@@ -157,7 +156,7 @@ test('client.auth.lock serializes across host instances, re-reads auth from disk
         active += 1;
         maxActive = Math.max(maxActive, active);
         events.push(`start:${name}`);
-        assert.ok(existsSync(join(dir, 'auth.lock')), 'auth.lock must exist while the lock is held');
+        assert.ok(existsSync(lockPath), 'the per-account lock file must exist while the lock is held');
         await new Promise((resolve) => setTimeout(resolve, 25));
         events.push(`end:${name}`);
         active -= 1;
@@ -167,11 +166,11 @@ test('client.auth.lock serializes across host instances, re-reads auth from disk
     await Promise.all([p1, p2]);
     assert.equal(maxActive, 1, 'two host instances in one process must be serialized');
     assert.deepEqual(events, ['start:A', 'end:A', 'start:B', 'end:B']);
-    assert.equal(existsSync(join(dir, 'auth.lock')), false, 'auth.lock must be released after the lock');
+    assert.equal(existsSync(lockPath), false, 'the per-account lock file must be released after the lock');
   });
 });
 
-test('client.auth.lock waits on a foreign auth.lock, degrades after timeout and takes over stale locks', async () => {
+test('client.auth.lock waits on a foreign lock file, degrades after timeout and takes over stale locks', async () => {
   const mod = await import(pathToFileURL(vendorIndex).href);
   await withTempDir(async (dir) => {
     const warnings = [];
@@ -182,6 +181,8 @@ test('client.auth.lock waits on a foreign auth.lock, degrades after timeout and 
     };
     const authStore = createAuthStore({ dir });
     authStore.load();
+    // 未登录任何账号时使用 legacy 的 auth.lock（与旧版本一致）
+    authStore.setAuth({ type: 'oauth', access: 'access-1', refresh: 'refresh-1', expires: Date.now() + 3600_000, accountId: 'tester' });
     const host = await createWorkBuddyHost({
       mod,
       siteId: 'workbuddy',
@@ -192,7 +193,7 @@ test('client.auth.lock waits on a foreign auth.lock, degrades after timeout and 
       lockRetryMs: 20,
       lockStaleMs: 5000
     });
-    const lockPath = join(dir, 'auth.lock');
+    const lockPath = join(dir, authLockFileName(authStore.currentAccountId()));
     writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'foreign-owner', at: Date.now() }), { encoding: 'utf8', mode: 0o600 });
 
     const started = Date.now();
@@ -203,7 +204,7 @@ test('client.auth.lock waits on a foreign auth.lock, degrades after timeout and 
     const elapsed = Date.now() - started;
     assert.equal(ran, true, 'a busy foreign lock must not block the sign-in: degrade and run fn');
     assert.ok(elapsed >= 100, `expected to wait before degrading (waited ${elapsed}ms)`);
-    assert.ok(warnings.some((line) => /auth\.lock/.test(line)), 'degrading must be logged');
+    assert.ok(warnings.some((line) => /\.lock/.test(line)), 'degrading must be logged');
     assert.equal(existsSync(lockPath), true, 'a foreign lock file must not be deleted');
 
     // 过期锁：接管并正常释放

@@ -28,6 +28,64 @@
           <p v-if="state.authExpired" class="wb-line wb-error">{{ t('authExpiredHint') }}</p>
           <p v-else-if="!state.signedIn" class="wb-line wb-dim">{{ t('signInHint') }}</p>
 
+          <!-- multi-account list -->
+          <h4 class="wb-subh">{{ t('accountsSection') }}</h4>
+          <ul v-if="state.accounts.length" class="wb-list">
+            <li v-for="a in state.accounts" :key="a.id" class="wb-acct">
+              <div class="wb-acct-head">
+                <span class="wb-dot" :class="{ on: a.current && !a.expired, expired: a.expired }"></span>
+                <span class="wb-acct-name">{{ accountName(a) }}</span>
+                <span class="wb-dim wb-acct-meta">{{ accountMeta(a) }}</span>
+                <span v-if="a.current" class="wb-row-state on">{{ t('accountCurrentTag') }}</span>
+                <span v-if="a.expired" class="wb-row-state">{{ t('accountExpiredTag') }}</span>
+              </div>
+              <p class="wb-line wb-dim wb-acct-usage">
+                <span>{{ accountUsageText(a) }}</span>
+                <button
+                  v-if="a.usage && (a.usage.windows || []).length"
+                  class="wb-link"
+                  type="button"
+                  @click="toggleUsageDetail(a.id)"
+                >
+                  {{ usageDetailId === a.id ? t('accountUsageHide') : t('accountUsageDetail') }}
+                </button>
+              </p>
+              <ul v-if="usageDetailId === a.id && a.usage" class="wb-kv">
+                <li v-for="(w, i) in a.usage.windows || []" :key="i">
+                  <span class="wb-k">{{ localizeWindowName(w.name) }}</span>
+                  <span class="wb-v">{{ windowText(w) }}</span>
+                </li>
+              </ul>
+              <div v-if="!a.current || renameId === a.id" class="wb-actions wb-acct-actions">
+                <button v-if="!a.current" class="wb-link" type="button" :disabled="loginBusy" @click="useAccount(a.id)">
+                  {{ t('accountUse') }}
+                </button>
+                <button v-if="!a.current" class="wb-link" type="button" :disabled="loginBusy" @click="askRemoveAccount(a.id)">
+                  {{ removeConfirmId === a.id ? t('accountRemoveConfirm') : t('accountRemove') }}
+                </button>
+                <button v-if="!a.current && renameId !== a.id" class="wb-link" type="button" @click="startRename(a)">
+                  {{ t('accountRename') }}
+                </button>
+                <template v-if="renameId === a.id">
+                  <input
+                    v-model="renameDraft"
+                    class="wb-field"
+                    type="text"
+                    spellcheck="false"
+                    :placeholder="t('accountRenamePlaceholder')"
+                    @keydown.enter="saveRename"
+                    @keydown.esc="cancelRename"
+                  />
+                  <button class="wb-link" type="button" @click="saveRename">{{ t('accountRenameSave') }}</button>
+                  <button class="wb-link" type="button" @click="cancelRename">{{ t('accountRenameCancel') }}</button>
+                </template>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="wb-line wb-dim">{{ t('accountsEmpty') }}</p>
+          <p class="wb-line wb-dim">{{ t('accountAddHint') }}</p>
+          <p v-if="desktopMethod" class="wb-line wb-dim">{{ t('accountDesktopSingleton') }}</p>
+
           <!-- sign-in pending -->
           <div v-if="state.login && state.login.pending" class="wb-pending">
             <p class="wb-line">{{ loginInstructionText }}</p>
@@ -212,13 +270,14 @@
         <section class="wb-section">
           <h3 class="wb-h">{{ t('usageSection') }}</h3>
           <div class="wb-actions">
-            <button class="wb-btn" type="button" :disabled="usageBusy || !state.signedIn" @click="loadUsage">
+            <button class="wb-btn" type="button" :disabled="usageBusy || Boolean(usageDisabledReason)" @click="loadUsage">
               {{ usageBusy ? t('usageLoading') : t('usageRefresh') }}
             </button>
             <button class="wb-btn" type="button" :disabled="checkinBusy || !state.signedIn" @click="doCheckin">
               {{ checkinBusy ? t('checkinRunning') : t('checkinButton') }}
             </button>
           </div>
+          <p v-if="usageDisabledReason" class="wb-line wb-dim">{{ usageDisabledReason }}</p>
           <p v-if="checkinMsg" class="wb-line" :class="{ 'wb-error': checkinError }">{{ checkinMsg }}</p>
           <template v-if="usage">
             <p v-if="usage.error" class="wb-line wb-error">{{ t('errorLine', { error: localizeError(usage.error) }) }}</p>
@@ -233,6 +292,105 @@
               <p v-else class="wb-line wb-dim">{{ t('usageEmpty') }}</p>
             </template>
           </template>
+
+          <p class="wb-line wb-dim">{{ t('usageSnapshotNote') }}</p>
+          <template v-if="state.orphanUsage.length">
+            <h4 class="wb-subh">{{ t('usageOrphanTitle') }}</h4>
+            <ul class="wb-list">
+              <li v-for="o in state.orphanUsage" :key="o.accountId" class="wb-acct">
+                <div class="wb-acct-head">
+                  <span class="wb-acct-name">{{ o.label || o.accountId }}</span>
+                  <span class="wb-dim">{{ t('usageSnapshotAt', { time: formatTime(o.at) }) }}</span>
+                  <span class="wb-row-state">{{ t('usageSnapshotStale') }}</span>
+                </div>
+                <p v-if="o.plan" class="wb-line wb-dim">{{ t('usagePlan', { plan: localizeUsagePlan(o.plan) || '-' }) }}</p>
+                <ul v-if="(o.windows || []).length" class="wb-kv">
+                  <li v-for="(w, i) in o.windows || []" :key="i">
+                    <span class="wb-k">{{ localizeWindowName(w.name) }}</span>
+                    <span class="wb-v">{{ windowText(w) }}</span>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </template>
+        </section>
+
+        <!-- ============================ token stats ============================ -->
+        <section class="wb-section">
+          <h3 class="wb-h">{{ t('statsSection') }}</h3>
+          <div class="wb-actions">
+            <button class="wb-btn" type="button" :disabled="statsBusy" @click="refreshStats">
+              {{ statsBusy ? t('refreshing') : t('statsRefresh') }}
+            </button>
+          </div>
+          <p class="wb-line wb-dim">{{ t('statsNote') }}</p>
+
+          <h4 class="wb-subh">{{ t('statsGatewayTitle') }}</h4>
+          <template v-if="gwStats.days.length">
+            <p class="wb-line">{{ statsTotalsLine(gwStats.totals) }}</p>
+            <p class="wb-line wb-dim">{{ t('statsByDay') }}</p>
+            <ul class="wb-kv">
+              <li v-for="d in gwStats.days.slice(0, 14)" :key="d.date">
+                <span class="wb-k">{{ d.date }}</span>
+                <span class="wb-v">{{ bucketLine(d) }}</span>
+              </li>
+            </ul>
+            <p class="wb-line wb-dim">{{ t('statsByModel') }}</p>
+            <ul class="wb-kv">
+              <li v-for="m in gwStats.byModel" :key="m.model">
+                <span class="wb-k">{{ m.model }}</span>
+                <span class="wb-v">{{ bucketLine(m) }}</span>
+              </li>
+            </ul>
+            <template v-if="gwStats.byAccount.length">
+              <p class="wb-line wb-dim">{{ t('statsByAccount') }}</p>
+              <ul class="wb-kv">
+                <li v-for="a in gwStats.byAccount" :key="a.accountKey">
+                  <span class="wb-k">{{ accountNameById(a.accountKey) }}</span>
+                  <span class="wb-v">{{ bucketLine(a) }}</span>
+                </li>
+              </ul>
+            </template>
+          </template>
+          <p v-else class="wb-line wb-dim">{{ t('statsEmpty') }}</p>
+
+          <h4 class="wb-subh">{{ t('statsLedgerTitle') }}</h4>
+          <template v-if="ledgerStats.available">
+            <p class="wb-line">{{ statsTotalsLine(ledgerStats.totals) }}</p>
+            <p class="wb-line wb-dim">
+              <span>{{ t('statsLedgerMatched', { count: ledgerStats.matched }) }}</span>
+              <template v-if="ledgerStats.excludedErrors">
+                <span> · </span>
+                <span>{{ t('statsLedgerExcluded', { count: ledgerStats.excludedErrors }) }}</span>
+              </template>
+            </p>
+            <p class="wb-line wb-dim">{{ t('statsByDay') }}</p>
+            <ul class="wb-kv">
+              <li v-for="d in ledgerStats.days.slice(0, 14)" :key="d.date">
+                <span class="wb-k">{{ d.date }}</span>
+                <span class="wb-v">{{ bucketLine(d) }}</span>
+              </li>
+            </ul>
+            <template v-if="ledgerStats.byModel.length">
+              <p class="wb-line wb-dim">{{ t('statsByModel') }}</p>
+              <ul class="wb-kv">
+                <li v-for="m in ledgerStats.byModel" :key="m.model">
+                  <span class="wb-k">{{ m.model }}</span>
+                  <span class="wb-v">{{ bucketLine(m) }}</span>
+                </li>
+              </ul>
+            </template>
+            <template v-if="ledgerStats.bySource.length">
+              <p class="wb-line wb-dim">{{ t('statsBySource') }}</p>
+              <ul class="wb-kv">
+                <li v-for="s in ledgerStats.bySource" :key="s.usageSource">
+                  <span class="wb-k">{{ s.usageSource }}</span>
+                  <span class="wb-v">{{ bucketLine(s) }}</span>
+                </li>
+              </ul>
+            </template>
+          </template>
+          <p v-else class="wb-line wb-dim">{{ t('statsLedgerUnavailable', { file: ledgerStats.file }) }}</p>
         </section>
 
         <!-- ============================ upstream ============================ -->
@@ -310,11 +468,20 @@ import { groupModelsByFree } from '../../shared/models.js';
 import { applyHarnessModels, unwireHarnessModels } from '../harness';
 import { ensureHarnessWiring } from '../sync';
 
+const EMPTY_BUCKET = { calls: 0, in: 0, out: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
 const state = reactive({
   loaded: false,
   signedIn: false,
   authExpired: false,
   auth: null,
+  accounts: [],
+  currentAccountId: null,
+  orphanUsage: [],
+  tokenStats: {
+    gateway: { updatedAt: null, days: [], totals: { ...EMPTY_BUCKET }, byModel: [], byAccount: [] },
+    ledger: { available: false, file: 'acp-usage-ledger.json', matched: 0, excludedErrors: 0, totals: { ...EMPTY_BUCKET }, byModel: [], bySource: [], days: [] }
+  },
   login: { pending: false, url: '', instructions: '', error: '', sameAccount: false },
   methods: [],
   options: {},
@@ -342,6 +509,11 @@ const apiKeyDraft = ref('');
 const enterpriseDraft = ref('');
 const defaultModelId = ref('');
 const usage = ref(null);
+const usageDetailId = ref('');
+const removeConfirmId = ref('');
+const renameId = ref('');
+const renameDraft = ref('');
+const statsBusy = ref(false);
 const wireMsg = ref('');
 const wireError = ref(false);
 const checkinMsg = ref('');
@@ -398,6 +570,96 @@ const accountLine = computed(() => {
   if (a.expiresAt) parts.push(t('accountExpires', { time: formatTime(a.expiresAt) }));
   return parts.join(' · ');
 });
+
+function accountName(a) {
+  if (!a) return '';
+  if (a.label) return a.label;
+  if (a.accountId) return a.accountId;
+  return `${t('accountSource' + cap(a.source))} ${a.id}`;
+}
+
+function accountMeta(a) {
+  if (!a) return '';
+  const parts = [t('accountSource' + cap(a.source))];
+  if (a.label && a.accountId) parts.push(a.accountId);
+  if (a.domain) parts.push(a.domain);
+  if (a.uidTail) parts.push(t('accountUid', { tail: a.uidTail }));
+  if (a.expiresAt) parts.push(t('accountExpires', { time: formatTime(a.expiresAt) }));
+  return parts.join(' · ');
+}
+
+function accountUsageText(a) {
+  if (!a) return '';
+  if (a.source === 'key') return t('accountUsageApiKey');
+  if (!a.usage) return a.expired ? t('accountUsageExpired') : t('accountUsageNever');
+  const parts = [];
+  if (a.usage.plan) parts.push(localizeUsagePlan(a.usage.plan) || a.usage.plan);
+  for (const w of a.usage.windows || []) {
+    const name = localizeWindowName(w.name);
+    const value = w.display ? localizeCreditDisplay(w.display) : w.balance !== undefined ? String(w.balance) : '';
+    if (name || value) parts.push(`${name} ${value}`.trim());
+  }
+  const when = formatTime(a.usage.at);
+  if (a.expired) parts.push(t('accountUsageStale', { time: when }));
+  else parts.push(t('accountUsageAt', { time: when }));
+  return parts.join(' · ');
+}
+
+const usageDisabledReason = computed(() => {
+  if (!state.signedIn) return t('usageRefreshNeedAccount');
+  const current = (state.accounts || []).find((a) => a.current);
+  if (current?.source === 'key') return t('usageRefreshApiKey');
+  if (state.authExpired) return t('usageRefreshExpired');
+  return '';
+});
+
+const gwStats = computed(() => state.tokenStats?.gateway || { updatedAt: null, days: [], totals: EMPTY_BUCKET, byModel: [], byAccount: [] });
+const ledgerStats = computed(
+  () =>
+    state.tokenStats?.ledger || {
+      available: false,
+      file: 'acp-usage-ledger.json',
+      matched: 0,
+      excludedErrors: 0,
+      totals: EMPTY_BUCKET,
+      byModel: [],
+      bySource: [],
+      days: []
+    }
+);
+
+function formatNum(n) {
+  const num = Number(n) || 0;
+  if (num >= 1000000) return `${Math.round((num / 1000000) * 10) / 10}M`;
+  if (num >= 1000) return `${Math.round(num / 100) / 10}K`;
+  return String(num);
+}
+
+function statsTotalsLine(b) {
+  const t2 = b || EMPTY_BUCKET;
+  return t('statsTotals', {
+    calls: t2.calls || 0,
+    in: formatNum(t2.in),
+    out: formatNum(t2.out),
+    cacheRead: formatNum(t2.cacheRead),
+    total: formatNum(t2.total)
+  });
+}
+
+function bucketLine(b) {
+  const x = b || EMPTY_BUCKET;
+  return `${x.calls || 0} · ${formatNum(x.in)} / ${formatNum(x.out)}`;
+}
+
+function accountNameById(accountKey) {
+  const key = String(accountKey || '');
+  if (!key || key === 'unknown') return t('statsAccountUnknown');
+  const found = (state.accounts || []).find((a) => a.id === key);
+  if (found) return accountName(found);
+  const orphan = (state.orphanUsage || []).find((o) => o.accountId === key);
+  if (orphan) return orphan.label || key;
+  return key;
+}
 
 const oauthButtons = computed(() => state.methods.filter((m) => m.type === 'oauth' && !(m.prompts && m.prompts.length)));
 const apiMethod = computed(() => state.methods.find((m) => m.type === 'api') || null);
@@ -614,6 +876,9 @@ async function logout() {
     await invoke('workbuddy:logout');
     usage.value = null;
     checkinMsg.value = '';
+    usageDetailId.value = '';
+    // 退出后仍要看到该账号上次的额度快照 → 重新拉一次状态
+    assignState(await invoke('workbuddy:state'));
   } catch (err) {
     notify(errText(err), 'error');
   } finally {
@@ -728,10 +993,87 @@ async function loadUsage() {
   usageBusy.value = true;
   try {
     usage.value = await invoke('workbuddy:usage');
+    // 额度读取会写快照 → 刷新状态里的账号额度摘要
+    try {
+      assignState(await invoke('workbuddy:state'));
+    } catch {
+      // ignore
+    }
   } catch (err) {
     usage.value = { error: errText(err) };
   } finally {
     usageBusy.value = false;
+  }
+}
+
+function toggleUsageDetail(id) {
+  usageDetailId.value = usageDetailId.value === id ? '' : id;
+}
+
+async function useAccount(id) {
+  loginBusy.value = true;
+  try {
+    await invoke('workbuddy:account:select', { accountId: id });
+    usage.value = null;
+    checkinMsg.value = '';
+    assignState(await invoke('workbuddy:state'));
+  } catch (err) {
+    notify(errText(err), 'error');
+  } finally {
+    loginBusy.value = false;
+  }
+}
+
+async function askRemoveAccount(id) {
+  if (removeConfirmId.value !== id) {
+    removeConfirmId.value = id;
+    return;
+  }
+  removeConfirmId.value = '';
+  loginBusy.value = true;
+  try {
+    await invoke('workbuddy:account:remove', { accountId: id });
+    if (usageDetailId.value === id) usageDetailId.value = '';
+    assignState(await invoke('workbuddy:state'));
+  } catch (err) {
+    notify(errText(err), 'error');
+  } finally {
+    loginBusy.value = false;
+  }
+}
+
+function startRename(a) {
+  renameId.value = a.id;
+  renameDraft.value = a.label || '';
+  removeConfirmId.value = '';
+}
+
+function cancelRename() {
+  renameId.value = '';
+  renameDraft.value = '';
+}
+
+async function saveRename() {
+  const id = renameId.value;
+  if (!id) return;
+  try {
+    await invoke('workbuddy:account:rename', { accountId: id, label: renameDraft.value });
+    cancelRename();
+    assignState(await invoke('workbuddy:state'));
+  } catch (err) {
+    notify(errText(err), 'error');
+  }
+}
+
+async function refreshStats() {
+  statsBusy.value = true;
+  try {
+    const stats = await invoke('workbuddy:stats');
+    if (stats) state.tokenStats = stats;
+  } catch (err) {
+    notify(errText(err), 'error');
+  } finally {
+    statsBusy.value = false;
   }
 }
 

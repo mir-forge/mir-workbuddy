@@ -11,8 +11,10 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createWorkBuddyHost } from './shim.js';
-import { authLogLine, createAuthStore, describeAuth, redactLogText } from './authStore.js';
+import { accountFingerprint, authLogLine, createAuthStore, describeAuth, redactLogText } from './authStore.js';
 import { createGateway, generateGatewayKey, isValidGatewayKey } from './gateway.js';
+import { createUsageCache } from './usageCache.js';
+import { createUsageStats, readMirLedgerSummary } from './usageStats.js';
 import { createUpstreamManager } from './upstreamManager.js';
 import { modelsFromProviderConfig } from '../shared/models.js';
 import { SITE_ID } from '../shared/paths.js';
@@ -67,6 +69,8 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   };
 
   const authStore = createAuthStore({ dir: dataDir, logger: log });
+  const usageStats = createUsageStats({ dir: dataDir, logger: log });
+  const usageCache = createUsageCache({ dir: dataDir, logger: log });
   let options = normalizeOptions(kv.get('options'));
   let login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
   let loginAbort = null;
@@ -75,7 +79,8 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   let loginSeq = 0;
   let latestInfo = null;
   let modelCache = null;
-  let authExpired = false;
+  // 失效的账号集合（按 accountKey）：每个账号各自记录，互不影响
+  const expiredAccounts = new Set();
   let current = null; // { host, provider, staticModels, staticUnsupported, info }
   let gateway = null;
   let gatewayInfo = { port: 0, apiKey: '' };
@@ -122,16 +127,29 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return false;
   }
 
-  function setAuthExpired(next) {
+  function setAuthExpired(next, accountId) {
+    const id = accountId || authStore.currentAccountId();
+    if (!id) return;
     const value = Boolean(next);
-    if (authExpired === value) return;
-    authExpired = value;
-    if (value) log.warn('[mir-workbuddy] account sign-in is expired / held signed out; a new sign-in is required');
+    const had = expiredAccounts.has(id);
+    if (had === value) return;
+    if (value) {
+      expiredAccounts.add(id);
+      log.warn(`[mir-workbuddy] account ${id} sign-in is expired / held signed out; a new sign-in is required`);
+    } else {
+      expiredAccounts.delete(id);
+    }
     void pushChanged();
   }
 
-  function clearAuthExpired() {
-    authExpired = false;
+  function clearAuthExpired(accountId) {
+    const id = accountId || authStore.currentAccountId();
+    if (id) expiredAccounts.delete(id);
+  }
+
+  function isAuthExpired(accountId) {
+    const id = accountId || authStore.currentAccountId();
+    return Boolean(id && expiredAccounts.has(id));
   }
 
   // ---- 上游模块加载 --------------------------------------------------------------
@@ -222,8 +240,9 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
    */
   async function listModels({ live = false, force = false } = {}) {
     const cur = requireCurrent();
+    const accountKey = authStore.currentAccountId();
     const auth = authStore.getAuth();
-    const cacheKey = `${cur.info.version}|${auth ? authLogLine(auth) : 'signed-out'}|${JSON.stringify(options)}`;
+    const cacheKey = `${cur.info.version}|${accountKey || 'no-account'}|${auth ? authLogLine(auth) : 'signed-out'}|${JSON.stringify(options)}`;
     if (!force && modelCache && modelCache.key === cacheKey && Date.now() - modelCache.at < MODEL_CACHE_TTL_MS) {
       return { ...modelCache.value, cached: true };
     }
@@ -235,7 +254,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
 
     if (live && auth) {
       try {
-        const table = await cur.host.hooks.provider.models(cur.provider, { auth });
+        const table = await cur.host.runAsAccount(accountKey, () => cur.host.hooks.provider.models(cur.provider, { auth }));
         if (table && typeof table === 'object' && !Array.isArray(table)) {
           const normalized = modelsFromProviderConfig({
             ...cur.provider,
@@ -251,7 +270,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       } catch (err) {
         liveError = redactLogText(err?.message || String(err));
         log.warn(`[mir-workbuddy] live model list failed: ${liveError}`);
-        if (looksAuthExpired(liveError)) setAuthExpired(true);
+        if (looksAuthExpired(liveError)) setAuthExpired(true, accountKey);
       }
     }
 
@@ -337,10 +356,31 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   }
 
   /**
+   * 在已有账号里找与 `next` 相同的那个：优先用上游 `same()`（uid + enterpriseId），
+   * 其次比 accountKey 指纹。找不到 = 新账号。
+   */
+  function resolveExistingAccount(next) {
+    const cur = current;
+    const accounts = authStore.listAccounts();
+    for (const account of accounts) {
+      let same = false;
+      try {
+        same = cur?.host?.hooks?.auth?.same?.(account.auth, next) === true;
+      } catch {
+        same = false;
+      }
+      if (same) return account.id;
+    }
+    const fp = accountFingerprint(next);
+    if (accounts.some((a) => a.id === fp)) return fp;
+    return null;
+  }
+
+  /**
    * 浏览器 OAuth / 桌面端签入（上游 `authorize()` 驱动）。
    * 立刻返回（url / instructions），`callback()` 在后台等待并落盘 auth。
    */
-  async function startLogin({ index, inputs } = {}) {
+  async function startLogin({ index, inputs, accountKey } = {}) {
     const cur = requireCurrent();
     if (login.pending) throw new Error('a WorkBuddy sign-in is already in progress');
     const methods = cur.host.hooks.auth.methods;
@@ -358,6 +398,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       throw new Error('upstream authorize() returned no callback');
     }
 
+    const targetAccount = typeof accountKey === 'string' && accountKey ? accountKey : null;
     const seq = ++loginSeq;
     login = {
       pending: true,
@@ -365,7 +406,8 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       instructions: handle.instructions || '',
       error: '',
       cancelled: false,
-      methodIndex: index
+      methodIndex: index,
+      targetAccount
     };
     pushLogin();
     if (handle.url) void openExternal(handle.url);
@@ -378,18 +420,24 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
         if (seq !== loginSeq) return; // 已被取消 / 被新的登录取代：丢弃结果
         if (res && res.type === 'success') {
           const next = authFromSignIn(res);
-          const prev = authStore.getAuth();
-          let sameAccount = false;
-          try {
-            sameAccount = cur.host.hooks.auth.same?.(prev, next) === true;
-          } catch {
-            sameAccount = false;
-          }
-          authStore.setAuth(next);
-          clearAuthExpired();
-          login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null, sameAccount };
+          // 与已有账号判重：同账号（上游 same() 语义，或指纹相同）→ 覆盖该账号；否则新建
+          const existingId = targetAccount || resolveExistingAccount(next);
+          const sameAccount = Boolean(existingId);
+          authStore.setAuth(next, existingId || undefined);
+          if (existingId) authStore.select(existingId);
+          clearAuthExpired(existingId || undefined);
+          login = {
+            pending: false,
+            url: '',
+            instructions: '',
+            error: '',
+            cancelled: false,
+            methodIndex: null,
+            sameAccount,
+            accountId: existingId || accountFingerprint(next)
+          };
           modelCache = null;
-          log.info(`[mir-workbuddy] signed in: ${authLogLine(authStore.getAuth())}`);
+          log.info(`[mir-workbuddy] signed in: ${authLogLine(next)}${existingId ? ' (updated existing account)' : ' (new account)'}`);
         } else {
           login = {
             pending: false,
@@ -445,7 +493,7 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return { opened: true };
   }
 
-  function loginApiKey(key) {
+  function loginApiKey(key, accountKey) {
     const value = String(key ?? '').trim();
     if (!value) throw new Error('API key is empty');
     loginSeq++;
@@ -455,15 +503,86 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
       // ignore
     }
     loginAbort = null;
-    authStore.setAuth({ type: 'api', key: value });
-    clearAuthExpired();
-    login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
+    const auth = { type: 'api', key: value };
+    const existingId = (typeof accountKey === 'string' && accountKey) || resolveExistingAccount(auth);
+    authStore.setAuth(auth, existingId || undefined);
+    if (existingId) authStore.select(existingId);
+    clearAuthExpired(existingId || undefined);
+    login = {
+      pending: false,
+      url: '',
+      instructions: '',
+      error: '',
+      cancelled: false,
+      methodIndex: null,
+      sameAccount: Boolean(existingId),
+      accountId: existingId || accountFingerprint(auth)
+    };
     modelCache = null;
-    log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(authStore.getAuth())}`);
-    return { ok: true, signedIn: true };
+    log.info(`[mir-workbuddy] signed in with API key: ${authLogLine(auth)}${existingId ? ' (updated existing account)' : ' (new account)'}`);
+    return { ok: true, signedIn: true, accountId: existingId || accountFingerprint(auth), sameAccount: Boolean(existingId) };
   }
 
-  function logout() {
+  // ---- 多账号管理 ----------------------------------------------------------------
+
+  /** 面板可安全展示的账号列表（describeAuth 已去掉所有 token；绝不含 access / refresh / key）。 */
+  function listAccountsState() {
+    const currentId = authStore.currentAccountId();
+    return authStore.listAccounts().map((account) => {
+      const desc = describeAuth(account.auth) || {};
+      const snapshot = usageCache.get(account.id);
+      return {
+        id: account.id,
+        label: account.label || '',
+        type: desc.type || '',
+        source: desc.source || '',
+        accountId: desc.accountId || '',
+        domain: desc.domain || '',
+        enterprise: Boolean(desc.enterprise),
+        uidTail: desc.uidTail || '',
+        expiresAt: desc.expiresAt || null,
+        expired: expiredAccounts.has(account.id),
+        current: account.id === currentId,
+        hasRefresh: Boolean(account.auth?.refresh) || account.auth?.source === 'desktop',
+        createdAt: account.createdAt || null,
+        updatedAt: account.updatedAt || null,
+        lastUsedAt: account.lastUsedAt || null,
+        usage: snapshot
+          ? { at: snapshot.at, plan: snapshot.plan || '', windows: snapshot.windows || [], signIn: snapshot.signIn || 'kept' }
+          : null
+      };
+    });
+  }
+
+  /** 已不在账号列表里、但还留着额度快照的账号（退出 / 移除后仍要能看上次的额度）。 */
+  function orphanUsageSnapshots(accountIds) {
+    const known = new Set(accountIds);
+    return usageCache
+      .list()
+      .filter((item) => !known.has(item.accountId))
+      .map((item) => ({
+        accountId: item.accountId,
+        label: item.label || '',
+        at: item.at,
+        plan: item.plan || '',
+        windows: item.windows || [],
+        signIn: item.signIn || 'kept'
+      }));
+  }
+
+  /** 切到另一个账号（不删任何凭据；该账号自己的失效标记保持原样）。 */
+  function selectAccount(accountId) {
+    const id = String(accountId || '');
+    authStore.select(id);
+    modelCache = null;
+    log.info(`[mir-workbuddy] switched account: ${id}`);
+    return { ok: true, currentAccountId: id };
+  }
+
+  /** 移除某个账号的凭据（不传 = 当前账号）。额度快照保留。 */
+  function removeAccount(accountId) {
+    const id = accountId ? String(accountId) : authStore.currentAccountId();
+    if (!id) throw new Error('no WorkBuddy account selected');
     loginSeq++;
     try {
       loginAbort?.abort();
@@ -472,44 +591,88 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     }
     loginAbort = null;
     login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
-    authStore.clear();
+    authStore.clear(id);
+    expiredAccounts.delete(id);
     clearAuthExpired();
     modelCache = null;
-    log.info('[mir-workbuddy] signed out');
-    return { ok: true, signedIn: false };
+    log.info(`[mir-workbuddy] removed account ${id}; remaining=${authStore.listAccounts().length}`);
+    return { ok: true, removed: id, signedIn: Boolean(authStore.getAuth()), currentAccountId: authStore.currentAccountId() };
+  }
+
+  function renameAccount(accountId, label) {
+    const clean = authStore.rename(String(accountId || ''), label);
+    // 同步快照上的展示名（快照与凭据分开存，改名不影响额度数据）
+    const snap = usageCache.get(String(accountId || ''));
+    if (snap) {
+      usageCache.set(String(accountId || ''), { plan: snap.plan, windows: snap.windows, signIn: snap.signIn, label: clean }, snap.at);
+    }
+    return { ok: true, accountId: String(accountId || ''), label: clean };
+  }
+
+  /** 退出登录 = 移除当前账号的凭据（其他账号保留，自动切到最近使用的那个）。 */
+  function logout(accountKey) {
+    const id = (typeof accountKey === 'string' && accountKey) || authStore.currentAccountId();
+    if (!id) {
+      loginSeq++;
+      try {
+        loginAbort?.abort();
+      } catch {
+        // ignore
+      }
+      loginAbort = null;
+      login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
+      clearAuthExpired();
+      modelCache = null;
+      return { ok: true, signedIn: Boolean(authStore.getAuth()), removed: null, currentAccountId: authStore.currentAccountId() };
+    }
+    return removeAccount(id);
   }
 
   // ---- 额度 / 签到 --------------------------------------------------------------
 
-  async function getUsage() {
+  /**
+   * 读某个账号（缺省 = 当前账号）的额度。
+   * 成功读取会写一份展示用快照到 usage-cache.json（删凭据不连带删快照）。
+   */
+  async function getUsage(accountKey) {
     const cur = requireCurrent();
     const hooks = cur.host.hooks;
-    if (typeof hooks.auth.usage !== 'function') return { error: 'upstream has no usage hook', signIn: 'kept' };
-    const auth = authStore.getAuth();
-    if (!auth) return { error: 'not signed in', signIn: 'kept' };
+    const key = (typeof accountKey === 'string' && accountKey) || authStore.currentAccountId();
+    if (typeof hooks.auth.usage !== 'function') return { error: 'upstream has no usage hook', signIn: 'kept', accountId: key || null };
+    const auth = key ? authStore.getAuth(key) : authStore.getAuth();
+    if (!auth) return { error: 'not signed in', signIn: 'kept', accountId: key || null };
     let result;
     try {
-      result = await hooks.auth.usage(cur.host.getAuth, cur.provider, { timed: false });
+      result = await cur.host.runAsAccount(key, () =>
+        hooks.auth.usage(() => authStore.getAuth(key), cur.provider, { timed: false })
+      );
     } catch (err) {
       result = { error: redactLogText(err?.message || String(err)), signIn: 'kept' };
     }
-    if (looksAuthExpired(result)) setAuthExpired(true);
-    else if (result && !result.error && result.signIn !== 'expired') setAuthExpired(false);
-    return result;
+    if (looksAuthExpired(result)) setAuthExpired(true, key);
+    else if (result && !result.error && result.signIn !== 'expired') setAuthExpired(false, key);
+    if (key && result && !result.error) {
+      const label = authStore.listAccounts().find((a) => a.id === key)?.label || '';
+      usageCache.set(key, { plan: result.plan, windows: result.windows, signIn: result.signIn, label }, Date.now());
+    }
+    return { ...result, accountId: key || null };
   }
 
-  async function checkin() {
+  async function checkin(accountKey) {
     const cur = requireCurrent();
     const hooks = cur.host.hooks;
+    const key = (typeof accountKey === 'string' && accountKey) || authStore.currentAccountId();
     if (typeof hooks.auth.checkin !== 'function') return { outcome: 'failed', message: 'upstream has no checkin hook' };
     let result;
     try {
-      result = await hooks.auth.checkin(cur.host.getAuth);
+      result = key
+        ? await cur.host.runAsAccount(key, () => hooks.auth.checkin(() => authStore.getAuth(key)))
+        : await hooks.auth.checkin(cur.host.getAuth);
     } catch (err) {
       result = { outcome: 'failed', message: redactLogText(err?.message || String(err)) };
     }
-    if (looksAuthExpired(result)) setAuthExpired(true);
-    else if (result && (result.outcome === 'claimed' || result.outcome === 'done')) setAuthExpired(false);
+    if (looksAuthExpired(result)) setAuthExpired(true, key);
+    else if (result && (result.outcome === 'claimed' || result.outcome === 'done')) setAuthExpired(false, key);
     return result;
   }
 
@@ -609,10 +772,23 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     const saved = readGatewayFile();
     const apiKey = saved.apiKey || generateGatewayKey();
     gateway = createGateway({
+      // 网关语义：永远用「当前账号」（多账号时由用户在面板里切换）
       getHost: () => (current ? { hooks: current.host.hooks, getAuth: current.host.getAuth, siteId: current.host.siteId } : null),
       listModels: (opts) => listModels(opts),
       logger: log,
-      apiKey
+      apiKey,
+      onUsage: (entry) => {
+        try {
+          usageStats.record({
+            model: entry.model,
+            accountKey: authStore.currentAccountId() || '',
+            usage: entry.usage,
+            at: Date.now()
+          });
+        } catch (err) {
+          log.warn(`[mir-workbuddy] failed to record token usage: ${redactLogText(err?.message || err)}`);
+        }
+      }
     });
     const started = await gateway.start(saved.port);
     gatewayInfo = { port: started.port, apiKey };
@@ -642,11 +818,38 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     };
   }
 
+  // ---- token 统计 ---------------------------------------------------------------
+
+  /**
+   * token 统计（两块来源，**绝不相加**）：
+   *   - gateway：本插件网关自记（含按账号归因，`<dataDir>/usage-stats.json`）
+   *   - ledger ：MIR 用量账本只读对照（`<userData>/acp-usage-ledger.json`，已排除 error 记录）
+   */
+  function getTokenStats() {
+    let gatewayStats;
+    try {
+      gatewayStats = usageStats.summary();
+    } catch (err) {
+      log.warn(`[mir-workbuddy] token stats summary failed: ${redactLogText(err?.message || err)}`);
+      gatewayStats = { updatedAt: null, days: [], totals: { calls: 0, in: 0, out: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, byModel: [], byAccount: [] };
+    }
+    let ledger;
+    try {
+      ledger = readMirLedgerSummary(ctx?.paths?.userData || '');
+    } catch (err) {
+      log.warn(`[mir-workbuddy] MIR usage ledger read failed: ${redactLogText(err?.message || err)}`);
+      ledger = { available: false, file: 'acp-usage-ledger.json', matched: 0, excludedErrors: 0, totals: { calls: 0, in: 0, out: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, byModel: [], bySource: [], days: [] };
+    }
+    return { gateway: gatewayStats, ledger };
+  }
+
   // ---- 面板状态 -----------------------------------------------------------------
 
   async function getState() {
     const cur = current;
     const auth = authStore.getAuth();
+    const currentAccountId = authStore.currentAccountId();
+    const accounts = listAccountsState();
     let listed = { models: [], unsupported: [], live: false, liveError: null };
     if (cur) {
       try {
@@ -665,8 +868,12 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     return {
       site: SITE_ID,
       signedIn: Boolean(auth),
-      authExpired: Boolean(authExpired),
+      authExpired: isAuthExpired(currentAccountId),
       auth: describeAuth(auth),
+      accounts,
+      currentAccountId,
+      orphanUsage: orphanUsageSnapshots(accounts.map((a) => a.id)),
+      tokenStats: getTokenStats(),
       login: { ...login },
       methods: cur ? listMethods() : [],
       options,
@@ -707,7 +914,9 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
   async function init() {
     mkdirSync(dataDir, { recursive: true });
     authStore.load();
-    log.info(`[mir-workbuddy] auth: ${authLogLine(authStore.getAuth())}`);
+    log.info(
+      `[mir-workbuddy] auth: ${authLogLine(authStore.getAuth())} accounts=${authStore.listAccounts().length}`
+    );
     await reloadHost();
     await startGateway();
     // 预先读一次实时模型表（失败不影响启动）
@@ -744,7 +953,12 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     reopenLogin,
     loginApiKey,
     logout,
+    listAccountsState,
+    selectAccount,
+    removeAccount,
+    renameAccount,
     getUsage,
+    getTokenStats,
     checkin,
     setOption,
     upstreamCheck,

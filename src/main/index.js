@@ -5,7 +5,7 @@
  *   - 加载 vendored 的上游 `@magpie-community/opencode-workbuddy-auth`（或激活的快照版本）；
  *   - 用宿主垫片（shim.js）把上游实例化成 hooks；
  *   - 在 127.0.0.1 起 OpenAI 兼容网关（gateway.js），把 WorkBuddy 模型喂给 MIR Harness；
- *   - 通过 IPC 给侧栏面板提供登录 / 模型 / 额度 / 签到 / 上游升级这些能力。
+ *   - 通过 IPC 给侧栏面板提供登录 / 多账号 / 模型 / 额度 / token 统计 / 签到 / 上游升级这些能力。
  *
  * 渲染层「一键接入 MIR」直接调 `window.electronAPI.acpGetHarnessConfig()` /
  * `acpSetHarnessConfig()` 把模型合并进 Harness 配置（见 src/shared/harnessMerge.js）。
@@ -80,7 +80,8 @@ export async function activate(ctx) {
       const index = Number.isInteger(params?.index) ? params.index : Number(params?.index);
       if (!Number.isInteger(index) || index < 0) throw new Error('login method index is required');
       const inputs = params?.inputs && typeof params.inputs === 'object' ? params.inputs : undefined;
-      return controller.startLogin({ index, inputs });
+      const accountKey = typeof params?.accountKey === 'string' && params.accountKey ? params.accountKey : undefined;
+      return controller.startLogin({ index, inputs, accountKey });
     })
   );
 
@@ -97,7 +98,7 @@ export async function activate(ctx) {
   ctx.ipc.registerHandler(
     'workbuddy:login:api',
     wrap(async (params = {}) => {
-      const res = controller.loginApiKey(params?.key);
+      const res = controller.loginApiKey(params?.key, typeof params?.accountKey === 'string' && params.accountKey ? params.accountKey : undefined);
       await controller.pushChanged();
       return res;
     })
@@ -105,8 +106,42 @@ export async function activate(ctx) {
 
   ctx.ipc.registerHandler(
     'workbuddy:logout',
-    wrap(async () => {
-      const res = controller.logout();
+    wrap(async (params = {}) => {
+      const res = controller.logout(typeof params?.accountKey === 'string' && params.accountKey ? params.accountKey : undefined);
+      await controller.pushChanged();
+      return res;
+    })
+  );
+
+  // ---- 多账号 ------------------------------------------------------------------
+
+  ctx.ipc.registerHandler(
+    'workbuddy:accounts',
+    wrap(async () => controller.listAccountsState())
+  );
+
+  ctx.ipc.registerHandler(
+    'workbuddy:account:select',
+    wrap(async (params = {}) => {
+      const res = controller.selectAccount(String(params?.accountId || ''));
+      await controller.pushChanged();
+      return res;
+    })
+  );
+
+  ctx.ipc.registerHandler(
+    'workbuddy:account:remove',
+    wrap(async (params = {}) => {
+      const res = controller.removeAccount(params?.accountId ? String(params.accountId) : undefined);
+      await controller.pushChanged();
+      return res;
+    })
+  );
+
+  ctx.ipc.registerHandler(
+    'workbuddy:account:rename',
+    wrap(async (params = {}) => {
+      const res = controller.renameAccount(String(params?.accountId || ''), params?.label);
       await controller.pushChanged();
       return res;
     })
@@ -140,12 +175,21 @@ export async function activate(ctx) {
 
   ctx.ipc.registerHandler(
     'workbuddy:usage',
-    wrap(async () => controller.getUsage())
+    wrap(async (params = {}) => {
+      const res = await controller.getUsage(params?.accountId ? String(params.accountId) : undefined);
+      await controller.pushChanged();
+      return res;
+    })
   );
 
   ctx.ipc.registerHandler(
     'workbuddy:checkin',
-    wrap(async () => controller.checkin())
+    wrap(async (params = {}) => controller.checkin(params?.accountId ? String(params.accountId) : undefined))
+  );
+
+  ctx.ipc.registerHandler(
+    'workbuddy:stats',
+    wrap(async () => controller.getTokenStats())
   );
 
   ctx.ipc.registerHandler(

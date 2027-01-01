@@ -19,10 +19,11 @@ MIR 插件主进程（Electron 主进程内）
  │    GET  /v1/models            → 当前可用的 OpenAI 兼容模型（/v2 端点）
  │    POST /v1/chat/completions  → 交给上游 auth.loader(getAuth).fetch 转发（签名 / 伪装 / gzip / 401 续签 / 重试都在上游里）
  │    只暴露 OpenAI 兼容模型（api.url 以 /v2 结尾）；Claude 系走 Anthropic /v1/messages → 暂不支持
- └─ 侧栏面板（WorkBuddy）：登录 / 模型勾选 / 一键接入 MIR / 额度与签到 / 上游版本跟进与回滚
+ └─ 侧栏面板（WorkBuddy）：多账号登录 / 模型勾选 / 一键接入 MIR / 各账号额度与快照 / Token 统计 / 签到 / 上游版本跟进与回滚
 ```
 
 - 登录方式：**浏览器 OAuth**、**桌面端签入**、**API Key**、**企业版（带登录域名）**（上游 `auth.methods` 四种）。
+- **多账号**：`auth.json` 是 v2 多账号结构（`{version:2, currentId, accounts:{<accountKey>:{...}}}`，`accountKey` 是账号指纹，绝不用 accountId 明文）；旧单账号文件读取时自动迁移。上游所有 hook 通过 `AsyncLocalStorage` 账号 scope 运行（`shim.runAsAccount`），续期锁按账号分文件（`auth.<accountKey>.lock`），不同账号绝不串号。
 - 凭据只存在 `<MIR userData>/plugin-data/mir-workbuddy/auth.json`，文件权限 **0600**；`refresh` token（rotating、一次性）不进日志、不进面板、不进任何导出。
 - 「一键接入」把选中的模型**合并**写进 MIR Harness 配置（`~/.mir-harness/config.json`，经 `window.electronAPI.acpGetHarnessConfig / acpSetHarnessConfig`，保留你已有的 provider / 模型）：注入条目的 id 带 `workbuddy/` 前缀（避免与用户同名 id 撞车）、apiKey 带固定标记 `mir-workbuddy-gateway-…`，端口变了会自动改写。
   - MIR Harness 会把配置里的 `id` **原样**发到 `POST {apiBase}/chat/completions` 的 `body.model`，所以本地网关在查表前会把 `workbuddy/` 前缀剥掉（裸 id 也照样接受，直连网关的外部客户端不受影响）。
@@ -69,7 +70,15 @@ MIR 插件主进程（Electron 主进程内）
 | **API Key** | 在输入框粘贴 key（在 `https://www.workbuddy.cn/profile/keys` 生成）→ 点「保存 Key」 | 最稳、最合规；但 API Key 账号读不到额度、也不能签到 |
 | **企业版** | 填企业版登录域名（如 `acme.sso.copilot.tencent.com`）→ 点「企业版登录」 | 走与浏览器登录相同的 OAuth 流程，登录地址换到企业域名 |
 
-登录成功后面板显示「已登录 · 账号标识 · 登录方式 · 过期时间（如有）」，可随时「登出」（清除 `auth.json`）。
+登录成功后面板显示「已登录 · 账号标识 · 登录方式 · 过期时间（如有）」。
+
+**多账号**（「连接」区的账号列表）：
+
+- 再用任意方式登录一个新账号 → 自动加入列表并成为「当前」账号；**同一账号不会重复添加**（按上游 `same()` 语义判重：uid + enterpriseId 相同即同账号，API Key 按 key 判重），命中就覆盖原账号。
+- 每行可「设为当前」（切换，不删凭据）、「重命名」（仅本地显示名）、「移除」（删该账号凭据；还有别的账号时自动切到最近使用过的那个）。
+- 「登出」= 移除当前账号的凭据（`auth.json` 里其他账号保留，全部移除才删文件）。
+- **桌面端签入是单例**：它只读本机桌面端当前账号，无法与浏览器登录的多账号并存。
+- 本地网关永远使用「当前账号」。
 
 ### 2）勾选模型 & 一键接入 MIR
 
@@ -83,11 +92,23 @@ MIR 插件主进程（Electron 主进程内）
 
 ### 3）额度与签到
 
-- 「额度」区点 **「查额度」** → 调上游 `auth.usage`，显示套餐与各额度窗口（`已用 / 总额`、重置时间、预计用尽时间）。
-- 点 **「每日签到」** → 调上游 `auth.checkin`，返回「签到成功 / 今日已签到 / 不可签到（原因）/ 失败（原因）」。
+- 「额度」区点 **「查额度」** → 用**当前账号**的凭据调上游 `auth.usage`，显示套餐与各额度窗口（`已用 / 总额`、重置时间、预计用尽时间）。
+- 账号列表每行也直接显示该账号上次读取的额度摘要，可点「额度明细」展开窗口。
+- **每次成功读取都会写一份快照**（`usage-cache.json`，0600，只存套餐 / 窗口展示字段，绝不存 token）。**退出登录或移除账号后，快照仍保留**：面板「已退出账号的额度快照」里能看到账号名、上次读取时间与「已失效」标记；读取失败不会覆盖已有快照。
+- 「查额度」按钮在没有可查询凭据时禁用并说明原因：未登录 / API Key 账号（如实标注「API Key 无法查询额度」）/ 该账号登录已失效。
+- 点 **「每日签到」** → 调上游 `auth.checkin`（当前账号），返回「签到成功 / 今日已签到 / 不可签到（原因）/ 失败（原因）」。
 - API Key 账号上游会回「credits unknown with an API key」/「check-in needs a signed-in account」——这是预期行为，面板会原样显示。
 
-### 4）选装：前置开关
+### 4）Token 统计
+
+面板「Token 统计」区给两块**互相独立、绝不相加**的数据（同一次请求两边都会出现）：
+
+| 来源 | 说明 |
+|---|---|
+| **网关自记（本插件）** | 网关转发每次 chat 请求时旁路解析 SSE / JSON 里的 `usage`（流式只保留未结束的一行 + 最后一个 usage 对象，不缓存全文），按天聚合落 `<dataDir>/usage-stats.json`（0600，保留最近 90 天）。**只记数字**（调用次数 / 输入 / 输出 / 缓存读 / 缓存写），绝不记 prompt / 回答内容。带 `model` 与 `accountKey`，所以**能按天 / 按模型 / 按账号**看——按账号归因只有这里能做到（MIR 账本没有账号维度）。 |
+| **MIR 用量账本（只读对照）** | 读 `<MIR userData>/acp-usage-ledger.json`（**只读，绝不写**），过滤 `modelId` 以 `workbuddy/`、`workbuddy-ai/` 开头的记录，**排除 `error === true` 的异常记录**（实测存在 `inputTokens:0 / outputTokens:4452277` 这类脏数据），并按 `usageSource`（response / usage_update / legacy）分开列。文件不存在或格式异常时静默降级。 |
+
+### 5）选装：前置开关
 
 「连接」区的 3 个上游开关（`auth.options`）：
 
@@ -153,7 +174,10 @@ HTTPS_PROXY=http://127.0.0.1:7899 npm run sync-upstream
 
 | 路径 | 内容 | 权限 / 备注 |
 |---|---|---|
-| `<MIR userData>/plugin-data/mir-workbuddy/auth.json` | WorkBuddy 登录凭据（oauth / desktop 标记 / api key） | **0600**；绝不进日志、面板、导出 |
+| `<MIR userData>/plugin-data/mir-workbuddy/auth.json` | WorkBuddy 多账号登录凭据（v2：`currentId` + `accounts{<accountKey>}`；oauth / desktop 标记 / api key） | **0600**；绝不进日志、面板、导出 |
+| `<MIR userData>/plugin-data/mir-workbuddy/auth.<accountKey>.lock` | 按账号的续期跨进程锁（无账号时是 `auth.lock`） | 瞬时文件，用完即删 |
+| `<MIR userData>/plugin-data/mir-workbuddy/usage-cache.json` | 各账号上次读取的额度快照（`{accountKey: {at, plan, windows, signIn, label?}}`） | **0600**；只存展示字段，不含 token；删凭据**不**删快照 |
+| `<MIR userData>/plugin-data/mir-workbuddy/usage-stats.json` | 网关自记的 token 用量（按天 / 模型 / 账号聚合，保留 90 天） | **0600**；只有数字，不含 prompt 内容 |
 | `<MIR userData>/plugin-data/mir-workbuddy/gateway.json` | 本地网关端口 + 本地访问令牌 `mir-workbuddy-gateway-<hex>` | 仅本机；令牌同时写进 Harness 配置的模型 `apiKey` 里 |
 | `<MIR userData>/plugin-data/mir-workbuddy/upstream-active.json` | 当前激活的上游快照版本 | 缺省 = vendor 内置版 |
 | `<MIR userData>/plugin-data/mir-workbuddy/upstream-snapshots/<ver>/` | 运行时下载的上游快照 | 可删除 |
@@ -186,6 +210,8 @@ npm run sync-upstream  # 跟进上游（见上）
 | `test/shim.test.mjs` | shim 实例化上游 → hook 集合完整、`config()` 产出模型、`chat.headers`、未登录 `loader() === {}`、`client.auth.set/lock` 落盘、日志不泄漏 token、`validateHooks` 拒绝契约变更 |
 | `test/models.test.mjs` | 只放行 OpenAI 兼容（`/v2`）模型；Claude（`/v1`）被排除并标记 `reason:'claude'`；语音模型标记 `speech`；用真实 vendor 上游校验全部模型 |
 | `test/authStore.test.mjs` | `auth.json` 0600 写入 / 读回 / 清除；api / desktop 形状；日志与面板描述不含 token |
+| `test/accounts.test.mjs` | **v1 → v2 迁移**（读旧文件自动迁移、落盘 v2、两账号并存、按账号写入不抢当前账号、select / rename / clear）；shim 账号 scope（`runAsAccount` 的 `getAuth` / `client.auth.set` / `lock` 不串号、锁文件按账号分、两个账号的锁互不阻塞）；登录判重（API Key 按 key、OAuth 按上游 `same()`）；**退出 / 移除账号后额度快照仍可读**；`authExpired` 按账号；**state 不含任何 token** |
+| `test/usageStats.test.mjs` | `normalizeUsage` 字段映射；SSE usage 嗅探（跨 chunk 切断）；网关 `onUsage`（流式 + 聚合）；`usage-stats.json` 按天 / 模型 / 账号聚合、0600、不含 prompt、保留窗口裁剪、坏文件容错；**MIR 账本过滤 `workbuddy/`+`workbuddy-ai/` 且排除 `error === true`**；账本只读（size/mtime/内容不变）；`usage-cache.json` 只存白名单字段 + 快照上限；controller 两块统计分开且不相加 |
 | `test/gateway.test.mjs` | `/v1/models`；`/v1/chat/completions` 流式**逐块透传**（用「门闩」流证明不是整包缓冲）；非流式聚合；`workbuddy/<id>` 与裸 `<id>` 两种模型 id 都被接受且上游收到原始 id；错 key / 未知模型 / Claude（含带前缀）/ 未登录 / 上游非 2xx 透传；非回环拒绝；`aggregateSse` |
 | `test/contract.test.mjs` | **跨模块契约**：真实 vendored 上游模型 → `mergeHarnessConfig` 注入的 `workbuddy/<raw>` id → 按 MIR 的方式发 `POST {model.apiBase}/chat/completions`（`body.model = model.id`、`Bearer model.apiKey`）→ 网关归一化 → 上游收到 `<raw>` 且 200 |
 | `test/upstream.test.mjs` | semver 比较与升级决策；registry 元数据解析；sha512 / sha256 integrity 校验与篡改检测；tar.gz 解包；`UPSTREAM.json` 字段 |
@@ -212,6 +238,7 @@ npm run sync-upstream  # 跟进上游（见上）
 
 ## 版本记录
 
+- **未发布（工作区改动，未改版本号）**：**多账号登录**（`auth.json` v2 + 自动迁移 v1、账号切换 / 新增 / 移除 / 重命名、按账号的 shim scope 与续期锁文件）；**按账号看额度**（`usage-cache.json` 额度快照，退出 / 移除后仍可看并标注时间与已失效，API Key 如实标注查不到额度）；**插件内 Token 统计**（网关自记 `usage-stats.json` 按天 / 模型 / 账号 + MIR 账本只读对照，排除 error 记录，两者不相加）。
 - **0.1.1**：面板文案中文化（英文文案补全中文/本地化错误与额度文案）；模型按**免费 / 收费分组**展示（`free_only` 生效时隐藏收费组并提示）；refresh token 吊销加固（跨进程 `auth.lock`、renewal 串行化、状态隔离）；登录失效在面板上明确提示。
 - **0.1.0**：首个公开版本。
 

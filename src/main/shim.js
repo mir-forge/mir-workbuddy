@@ -4,7 +4,13 @@
  *
  * 上游只解构 `{ client, magpie }`，用到的宿主触点（调研报告 §2.7 实测，v0.2.103/0.2.104）：
  *   client.auth.set({ path:{id}, body })   → 刷新后写回 auth
- *   client.auth.lock({ path:{id} }, fn)    → 按 provider 串行（我们按站点 + dataDir：进程内链 + <dataDir>/auth.lock 跨进程文件锁）
+ *   client.auth.lock({ path:{id} }, fn)    → 按 provider 串行（我们按 dataDir + 账号：进程内链 +
+ *                                             <dataDir>/auth.<accountKey>.lock 跨进程文件锁）
+ *
+ * 多账号：上游所有 hook 都收 `getAuth`，但 `client.auth.set / lock` 不带账号信息（上游恒传
+ * `path.id = 'workbuddy'`）。所以这里用 `node:async_hooks` 的 AsyncLocalStorage 做**账号 scope**：
+ * 宿主在调用某个账号的上游 hook 前 `runAsAccount(key, fn)`，scope 内的 set / lock / getAuth
+ * 都作用在该账号上；没有 scope 时退回「当前账号」。锁文件与进程内链也按账号分键，绝不串号。
  *   client.app.log({ body:{...} })         → 可选日志（脱敏后写 logger，并追加到 <dataDir>/upstream.log）
  *   magpie.option(siteId, key)             → 读 4 个开关（free_only / hide_dsh / *_flash_estimate）
  *   magpie.proxy                           → 仅 AI 站 ASR WebSocket 用，忽略
@@ -12,10 +18,12 @@
  *   hooks.auth.methods[].authorize()       → 宿主驱动登录（见 controller.js）
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { redactLogText } from './authStore.js';
 
+/** 无账号（未登录 / 未知）时使用的锁文件名（与旧单账号版本同名）。 */
 const AUTH_LOCK_FILE = 'auth.lock';
 const UPSTREAM_LOG_FILE = 'upstream.log';
 const UPSTREAM_LOG_MAX_BYTES = 200 * 1024;
@@ -31,8 +39,26 @@ const DEFAULT_LOCK_STALE_MS = 30_000;
  */
 const processChains = new Map();
 
+/**
+ * 账号 scope：**模块级**，同一进程里多个 host 实例（workbuddy / workbuddy-ai）共享。
+ * 值是 accountKey（`accountFingerprint(auth)`）。
+ */
+const accountScope = new AsyncLocalStorage();
+
+/** 当前 scope 里的账号 key（无 scope 时 null）。 */
+export function scopedAccountKey() {
+  const store = accountScope.getStore();
+  return typeof store === 'string' && store ? store : null;
+}
+
 function chainKey(dataDir, id) {
   return `${dataDir || ''}\u0000${id}`;
+}
+
+/** 按账号的锁文件名：有账号 = `auth.<accountKey>.lock`，无账号 = `auth.lock`。 */
+export function authLockFileName(accountKey) {
+  const key = String(accountKey || '').trim();
+  return key ? `auth.${key}.lock` : AUTH_LOCK_FILE;
 }
 
 function withProcessLock(key, fn) {
@@ -205,13 +231,19 @@ export async function createWorkBuddyHost({
   };
   const storeFile = typeof authStore.filePath === 'function' ? authStore.filePath() : '';
   const dataDir = storeFile ? dirname(storeFile) : '';
-  const lockPath = dataDir ? join(dataDir, AUTH_LOCK_FILE) : '';
   const logFile = dataDir ? join(dataDir, UPSTREAM_LOG_FILE) : '';
 
-  // 按 dataDir + 站点串行化续期：模块级链（同进程多个 host 实例共享）
-  // + 跨进程文件锁 auth.lock。
+  /** scope 里的账号；没有 scope 时退回 authStore 的当前账号（可能为 null）。 */
+  function activeAccountKey() {
+    return scopedAccountKey() || (typeof authStore.currentAccountId === 'function' ? authStore.currentAccountId() : null) || null;
+  }
+
+  // 按 dataDir + 账号 + 站点串行化续期：模块级链（同进程多个 host 实例共享）
+  // + 跨进程文件锁 auth.<accountKey>.lock（不同账号互不阻塞，也不会共用一把锁串号）。
   function withLock(id, fn) {
-    const key = chainKey(dataDir, id);
+    const accountKey = activeAccountKey();
+    const key = chainKey(dataDir, `${accountKey || '-'}\u0000${id}`);
+    const lockPath = dataDir ? join(dataDir, authLockFileName(accountKey)) : '';
     return withProcessLock(key, async () => {
       let fileLock = null;
       if (lockPath) {
@@ -223,8 +255,9 @@ export async function createWorkBuddyHost({
         });
       }
       try {
-        // 拿到锁之后再读盘（authStore.getAuth 会按 mtime/size 回读最新凭据）
-        return await fn(authStore.getAuth() ?? undefined);
+        // 拿到锁之后再读盘（authStore.getAuth 会按 mtime/size 回读最新凭据），且只读该账号
+        const stored = accountKey ? authStore.getAuth(accountKey) : authStore.getAuth();
+        return await fn(stored ?? undefined);
       } finally {
         fileLock?.release?.();
       }
@@ -236,7 +269,12 @@ export async function createWorkBuddyHost({
       async set(payload) {
         const body = payload?.body;
         if (!body || typeof body !== 'object') throw new Error('client.auth.set: missing body');
-        authStore.setAuth(body);
+        // scope 里的账号：只更新该账号（不切换当前账号）；
+        // 无 scope（例如网关转发时的续期）：写到当前账号，绝不因为 body 缺 uid 而凭空多出一个账号
+        const scoped = scopedAccountKey();
+        const current = typeof authStore.currentAccountId === 'function' ? authStore.currentAccountId() : null;
+        const target = scoped || current || null;
+        authStore.setAuth(body, target || undefined);
         return true;
       },
       lock(args, fn) {
@@ -272,8 +310,16 @@ export async function createWorkBuddyHost({
 
   const resolvedSiteId = typeof hooks.auth?.provider === 'string' && hooks.auth.provider ? hooks.auth.provider : siteId;
 
+  /** scope 内取该账号的 auth；无 scope 取当前账号。 */
   async function getAuth() {
-    return authStore.getAuth() ?? undefined;
+    const scoped = scopedAccountKey();
+    return (scoped ? authStore.getAuth(scoped) : authStore.getAuth()) ?? undefined;
+  }
+
+  /** 在某个账号的 scope 里跑 fn（上游的 set / lock / getAuth 都落在这个账号上）。 */
+  function runAsAccount(accountKey, fn) {
+    if (!accountKey) return fn();
+    return accountScope.run(String(accountKey), fn);
   }
 
   /** 跑一次 `config(config)` 钩子，拿到该站点的 provider 声明（含内置模型表）。 */
@@ -285,5 +331,5 @@ export async function createWorkBuddyHost({
     return provider;
   }
 
-  return { siteId: resolvedSiteId, hooks, getAuth, client, readProviderConfig };
+  return { siteId: resolvedSiteId, hooks, getAuth, runAsAccount, client, readProviderConfig };
 }

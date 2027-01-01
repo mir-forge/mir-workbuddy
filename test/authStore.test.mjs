@@ -46,7 +46,11 @@ test('authStore writes auth.json with mode 0600, reads it back and clears it', a
     assert.equal(st.mode & 0o777, 0o600, 'auth.json must be 0600');
 
     const onDisk = JSON.parse(await readFile(file, 'utf8'));
-    assert.equal(onDisk.auth.refresh, OAUTH_AUTH.refresh);
+    assert.equal(onDisk.version, 2, 'auth.json must be written in the v2 multi-account shape');
+    const key = accountFingerprint(OAUTH_AUTH);
+    assert.equal(onDisk.currentId, key);
+    assert.equal(onDisk.accounts[key].auth.refresh, OAUTH_AUTH.refresh);
+    assert.equal(onDisk.accounts[key].id, key);
     assert.ok(onDisk.updatedAt);
 
     // a fresh store (new process) reads the same auth back

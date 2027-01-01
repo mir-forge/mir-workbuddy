@@ -188,8 +188,10 @@ test('controller: api-key login persists 0600 auth, state hides the key, logout 
     const authPath = join(dataDir, 'auth.json');
     assert.equal(statSync(authPath).mode & 0o777, 0o600);
     const onDisk = JSON.parse(readFileSync(authPath, 'utf8'));
-    assert.equal(onDisk.auth.type, 'api');
-    assert.equal(onDisk.auth.key, 'wb-api-key-for-test');
+    assert.equal(onDisk.version, 2);
+    const entry = onDisk.accounts[onDisk.currentId];
+    assert.equal(entry.auth.type, 'api');
+    assert.equal(entry.auth.key, 'wb-api-key-for-test');
 
     const state = await controller.getState();
     assert.equal(state.signedIn, true);

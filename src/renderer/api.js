@@ -48,3 +48,29 @@ export function onChanged(handler) {
 export function onLogin(handler) {
   return onEvent('workbuddy:login', handler);
 }
+
+// ---- 多账号 / 额度 / token 统计的薄封装（都走插件自己的 IPC） ---------------------
+
+export function listAccounts() {
+  return invoke('workbuddy:accounts');
+}
+
+export function selectAccount(accountId) {
+  return invoke('workbuddy:account:select', { accountId });
+}
+
+export function removeAccount(accountId) {
+  return invoke('workbuddy:account:remove', accountId ? { accountId } : {});
+}
+
+export function renameAccount(accountId, label) {
+  return invoke('workbuddy:account:rename', { accountId, label });
+}
+
+export function fetchUsage(accountId) {
+  return invoke('workbuddy:usage', accountId ? { accountId } : {});
+}
+
+export function fetchTokenStats() {
+  return invoke('workbuddy:stats');
+}

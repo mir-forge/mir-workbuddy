@@ -1,7 +1,7 @@
 {
   "id": "mir-workbuddy",
   "name": "WorkBuddy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "WorkBuddy 大模型接入：把 WorkBuddy（腾讯 CodeBuddy 系）账号 / API Key 接到 MIR Harness —— 本机 127.0.0.1 OpenAI 兼容网关、浏览器/桌面/API Key/企业版登录、额度与每日签到、上游版本一键跟进与快照回滚。（非官方第三方客户端，模拟客户端行为，仅供个人学习，账号风险自负；上游 @magpie-community/opencode-workbuddy-auth，MIT）",
   "author": "MIR Community",
   "main": "main.js",

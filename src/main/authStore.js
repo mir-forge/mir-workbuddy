@@ -22,8 +22,9 @@
  *   api     : { type:'api', key }
  *
  * 兼容 v1：旧文件只有 `{ version:1, auth, updatedAt }`，读取时自动在内存里迁移成 v2
- * （accountKey = accountFingerprint(auth)，currentId = 该账号）；**下一次写入时**落盘为 v2。
- * 只读路径（getAuth / getRaw / listAccounts）绝不写盘。
+ * （accountKey = accountFingerprint(auth)，currentId = 该账号）。
+ * **只有显式 `load()` 或任何写入动作才会把 v2 落盘**：只读路径（getAuth / getRaw /
+ * listAccounts / currentAccountId）绝不写盘（连 v1 → v2 的迁移也不写）。
  *
  * 安全纪律：
  *   - `refresh` 是 rotating（一次性）凭据，绝不写进日志、导出、备份或面板；
@@ -285,10 +286,12 @@ export function createAuthStore({ dir, logger } = {}) {
     return state;
   }
 
+  /**
+   * 显式加载：**唯一**会把 v1 → v2 迁移落盘的地方（controller.init() 调它）。
+   * 只读路径走 syncFromDisk()，不会走到这里。
+   */
   function load() {
     ensureDir();
-    loaded = false;
-    diskSig = undefined;
     const before = parseFile();
     state = before.state;
     loaded = true;
@@ -312,12 +315,9 @@ export function createAuthStore({ dir, logger } = {}) {
     diskSig = statSignature();
   }
 
+  /** 只读同步：发现磁盘变化就重读（v1 迁移只在内存里，不写盘）。 */
   function syncFromDisk() {
-    if (!loaded) {
-      load();
-      return;
-    }
-    refreshFromDisk();
+    refreshFromDisk({ force: !loaded });
   }
 
   function currentAuth() {

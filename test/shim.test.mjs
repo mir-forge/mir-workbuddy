@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -212,6 +212,29 @@ test('client.auth.lock waits on a foreign lock file, degrades after timeout and 
     utimesSync(lockPath, old, old);
     await host.client.auth.lock({ path: { id: 'workbuddy' } }, async () => {});
     assert.equal(existsSync(lockPath), false, 'a stale lock must be taken over and released');
+  });
+});
+
+test('client.auth.lock with no account signed in uses the legacy auth.lock file', async () => {
+  const mod = await import(pathToFileURL(vendorIndex).href);
+  await withTempDir(async (dir) => {
+    const authStore = createAuthStore({ dir });
+    authStore.load();
+    assert.equal(authStore.currentAccountId(), null, 'no account is signed in yet');
+    const host = await createWorkBuddyHost({ mod, siteId: 'workbuddy', authStore, getOptions: () => ({}) });
+
+    let sawLegacyLock = false;
+    let stored = 'unset';
+    await host.client.auth.lock({ path: { id: 'workbuddy' } }, async (auth) => {
+      sawLegacyLock = existsSync(join(dir, 'auth.lock'));
+      stored = auth;
+    });
+    assert.equal(sawLegacyLock, true, 'without any account the lock file must stay auth.lock');
+    assert.equal(stored, undefined, 'no account signed in → the lock callback gets no auth');
+    assert.equal(existsSync(join(dir, 'auth.lock')), false, 'the legacy lock file must be released');
+    // 没有账号时不会凭空造出按账号的锁文件
+    const files = readdirSync(dir).filter((f) => /^auth\..+\.lock$/.test(f));
+    assert.deepEqual(files, [], 'no per-account lock file should be created when no account exists');
   });
 });
 

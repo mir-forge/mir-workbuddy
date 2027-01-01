@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { accountFingerprint, createAuthStore } from '../src/main/authStore.js';
-import { authLockFileName, createWorkBuddyHost } from '../src/main/shim.js';
+import { authLockFileName, createWorkBuddyHost, scopedAccountKey } from '../src/main/shim.js';
 import { createController } from '../src/main/controller.js';
 
 const root = resolve(fileURLToPath(import.meta.url), '..', '..');
@@ -49,11 +49,17 @@ test('authStore migrates a v1 auth.json to v2 on load and keeps both accounts af
     writeFileSync(file, JSON.stringify({ version: 1, auth: AUTH_A, updatedAt: '2026-01-01T00:00:00.000Z' }, null, 2), 'utf8');
 
     const store = createAuthStore({ dir });
-    store.load();
+    // 只读路径（未显式 load）读 v1：能读到，但绝不写盘（迁移只在内存里）
     assert.deepEqual(store.getAuth(), AUTH_A, 'v1 auth must still be readable');
     assert.equal(store.currentAccountId(), accountFingerprint(AUTH_A));
+    assert.equal(store.listAccounts().length, 1);
+    const stillV1 = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(stillV1.version, 1, 'read-only paths must not rewrite auth.json');
+    assert.equal(stillV1.auth.uid, AUTH_A.uid);
 
-    // 迁移落盘为 v2
+    // 显式 load() 才把迁移落盘为 v2
+    store.load();
+    assert.deepEqual(store.getAuth(), AUTH_A, 'v1 auth must still be readable');
     const migrated = JSON.parse(readFileSync(file, 'utf8'));
     assert.equal(migrated.version, 2);
     assert.equal(migrated.currentId, accountFingerprint(AUTH_A));
@@ -189,11 +195,26 @@ test('shim: runAsAccount scopes getAuth / client.auth.set / lock to one account 
     await lockA;
     assert.equal(existsSync(join(dir, `auth.${keyA}.lock`)), false);
 
-    // 无 scope 的 set（例如网关转发时的续期）：写到当前账号（B），不会凭空多出第三个账号
+    // 无 scope 的 set（例如网关转发时的续期）：body 不带身份 → 写到当前账号（B），不会凭空多出第三个账号
     await host.client.auth.set({ path: { id: 'workbuddy' }, body: { type: 'oauth', access: 'ACCESS-B-RENEWED', refresh: 'REFRESH-B-RENEWED', expires: 1_900_000_000_000 } });
     assert.equal(authStore.listAccounts().length, 2, 'a scope-less renewal must update the current account, not add a new one');
     assert.equal(authStore.getAuth(keyB).access, 'ACCESS-B-RENEWED');
     assert.equal(authStore.getAuth(keyA).access, renewedA.access, 'the other account must stay untouched');
+
+    // P3-2：切号瞬间 A 的续期（body 带 A 的 uid）落到 B 的槽位 → 必须按 body 指纹落到 A 的槽位
+    const lateRenewalA = { ...renewedA, access: 'ACCESS-TOKEN-A-LATE-RENEWAL' };
+    await host.client.auth.set({ path: { id: 'workbuddy' }, body: lateRenewalA });
+    assert.equal(authStore.getAuth(keyA).access, lateRenewalA.access, 'the renewal must land in the account the body identifies');
+    assert.equal(authStore.getAuth(keyB).access, 'ACCESS-B-RENEWED', 'the current account must not be overwritten by another account\'s renewal');
+    assert.equal(authStore.currentAccountId(), keyB, 'a late renewal must not switch the current account');
+    assert.equal(authStore.listAccounts().length, 2);
+
+    // 即使 scope 说的是 B，body 明确是 A 的身份也不能写进 B 的槽位
+    await host.runAsAccount(keyB, () =>
+      host.client.auth.set({ path: { id: 'workbuddy' }, body: { ...lateRenewalA, access: 'ACCESS-TOKEN-A-SCOPED-B' } })
+    );
+    assert.equal(authStore.getAuth(keyA).access, 'ACCESS-TOKEN-A-SCOPED-B');
+    assert.equal(authStore.getAuth(keyB).access, 'ACCESS-B-RENEWED');
   });
 });
 
@@ -358,7 +379,10 @@ test('controller: per-account usage snapshots survive logout/removal and authExp
     try {
       // A 的额度可读 → 写快照；B 先可读、随后变成 expired
       let bExpired = false;
+      const usageScopes = [];
       hooks.auth.usage = async (getAuth) => {
+        // 上游 hook 必须跑在该账号的 AsyncLocalStorage scope 里（否则续期会写错账号）
+        usageScopes.push(scopedAccountKey());
         const auth = await getAuth();
         if (auth?.uid === AUTH_A.uid) {
           return {
@@ -377,6 +401,7 @@ test('controller: per-account usage snapshots survive logout/removal and authExp
       const usageA = await controller.getUsage(keyA);
       assert.equal(usageA.plan, 'Pro');
       assert.equal(usageA.accountId, keyA);
+      assert.equal(usageScopes[0], keyA, 'getUsage(accountKey) must call the upstream hook inside that account scope');
       assert.equal((await controller.getState()).authExpired, false, 'the current account (B) is not expired yet');
 
       // 快照落盘 0600，且只含展示字段
@@ -390,6 +415,7 @@ test('controller: per-account usage snapshots survive logout/removal and authExp
       // B：先正常读一次（写快照）
       const usageBFirst = await controller.getUsage();
       assert.equal(usageBFirst.plan, 'Free plan');
+      assert.equal(usageScopes[1], keyB, 'getUsage() without an argument must scope to the current account');
 
       // B：当前账号，读取返回 expired → 只标记 B，且不覆盖已有快照
       bExpired = true;
@@ -419,6 +445,33 @@ test('controller: per-account usage snapshots survive logout/removal and authExp
       assert.equal(state.orphanUsage[0].windows[0].display, '1,000 / 2,000 credits');
       assert.ok(existsSync(cacheFile), 'removing credentials must not delete the usage snapshot file');
       assert.ok(!JSON.stringify(state).includes(AUTH_A.access));
+
+      // P2-1：B 与 C 都已失效；移除 C 后（current 切到 B）B 的失效标记必须还在
+      {
+        controller.authStore.setAuth({ ...AUTH_A, uid: 'uid-000000000B', accountId: 'Bee' });
+        controller.authStore.setAuth({ ...AUTH_A, uid: 'uid-000000000C', accountId: 'Cee' });
+        const keyOf = (uid) => accountFingerprint({ uid });
+        const keyB3 = keyOf('uid-000000000B');
+        const keyC3 = keyOf('uid-000000000C');
+        bExpired = true;
+        await controller.getUsage(keyB3);
+        await controller.getUsage(keyC3);
+        let s3 = await controller.getState();
+        assert.equal(s3.accounts.find((a) => a.id === keyB3).expired, true);
+        assert.equal(s3.accounts.find((a) => a.id === keyC3).expired, true);
+        controller.removeAccount(keyC3);
+        s3 = await controller.getState();
+        assert.equal(s3.currentAccountId, keyB3, 'removing C switches current to B');
+        assert.equal(
+          s3.accounts.find((a) => a.id === keyB3).expired,
+          true,
+          'removing an account must not clear the new current account\'s expired flag'
+        );
+        assert.equal(s3.authExpired, true, 'state.authExpired must follow the new current account');
+        // 收尾：把这两个临时账号清掉，保持后续断言（退出最后一个账号）成立
+        controller.removeAccount(keyB3);
+        controller.removeAccount(keyC3);
+      }
 
       // 退出最后一个账号后，状态仍能给出快照（未登录也能看上次额度）
       controller.logout();

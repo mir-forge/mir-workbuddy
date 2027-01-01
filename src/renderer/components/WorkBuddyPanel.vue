@@ -56,14 +56,14 @@
                   <span class="wb-v">{{ windowText(w) }}</span>
                 </li>
               </ul>
-              <div v-if="!a.current || renameId === a.id" class="wb-actions wb-acct-actions">
+              <div class="wb-actions wb-acct-actions">
                 <button v-if="!a.current" class="wb-link" type="button" :disabled="loginBusy" @click="useAccount(a.id)">
                   {{ t('accountUse') }}
                 </button>
                 <button v-if="!a.current" class="wb-link" type="button" :disabled="loginBusy" @click="askRemoveAccount(a.id)">
                   {{ removeConfirmId === a.id ? t('accountRemoveConfirm') : t('accountRemove') }}
                 </button>
-                <button v-if="!a.current && renameId !== a.id" class="wb-link" type="button" @click="startRename(a)">
+                <button v-if="renameId !== a.id" class="wb-link" type="button" @click="startRename(a)">
                   {{ t('accountRename') }}
                 </button>
                 <template v-if="renameId === a.id">
@@ -452,7 +452,18 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
-import { invoke, notify, onChanged, onLogin, getPluginContext } from '../api';
+import {
+  invoke,
+  notify,
+  onChanged,
+  onLogin,
+  getPluginContext,
+  selectAccount,
+  removeAccount,
+  renameAccount,
+  fetchUsage,
+  fetchTokenStats
+} from '../api';
 import {
   t,
   currentLocale,
@@ -992,7 +1003,7 @@ async function unwire() {
 async function loadUsage() {
   usageBusy.value = true;
   try {
-    usage.value = await invoke('workbuddy:usage');
+    usage.value = await fetchUsage();
     // 额度读取会写快照 → 刷新状态里的账号额度摘要
     try {
       assignState(await invoke('workbuddy:state'));
@@ -1013,7 +1024,7 @@ function toggleUsageDetail(id) {
 async function useAccount(id) {
   loginBusy.value = true;
   try {
-    await invoke('workbuddy:account:select', { accountId: id });
+    await selectAccount(id);
     usage.value = null;
     checkinMsg.value = '';
     assignState(await invoke('workbuddy:state'));
@@ -1032,7 +1043,7 @@ async function askRemoveAccount(id) {
   removeConfirmId.value = '';
   loginBusy.value = true;
   try {
-    await invoke('workbuddy:account:remove', { accountId: id });
+    await removeAccount(id);
     if (usageDetailId.value === id) usageDetailId.value = '';
     assignState(await invoke('workbuddy:state'));
   } catch (err) {
@@ -1057,7 +1068,7 @@ async function saveRename() {
   const id = renameId.value;
   if (!id) return;
   try {
-    await invoke('workbuddy:account:rename', { accountId: id, label: renameDraft.value });
+    await renameAccount(id, renameDraft.value);
     cancelRename();
     assignState(await invoke('workbuddy:state'));
   } catch (err) {
@@ -1068,7 +1079,7 @@ async function saveRename() {
 async function refreshStats() {
   statsBusy.value = true;
   try {
-    const stats = await invoke('workbuddy:stats');
+    const stats = await fetchTokenStats();
     if (stats) state.tokenStats = stats;
   } catch (err) {
     notify(errText(err), 'error');

@@ -592,8 +592,9 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
     loginAbort = null;
     login = { pending: false, url: '', instructions: '', error: '', cancelled: false, methodIndex: null };
     authStore.clear(id);
+    // 只清掉被移除账号自己的失效标记：authStore.clear(id) 已把 currentId 切到别的账号，
+    // 这里若无参调 clearAuthExpired() 会误删「新当前账号」的标记
     expiredAccounts.delete(id);
-    clearAuthExpired();
     modelCache = null;
     log.info(`[mir-workbuddy] removed account ${id}; remaining=${authStore.listAccounts().length}`);
     return { ok: true, removed: id, signedIn: Boolean(authStore.getAuth()), currentAccountId: authStore.currentAccountId() };

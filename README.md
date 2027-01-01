@@ -75,7 +75,7 @@ MIR 插件主进程（Electron 主进程内）
 **多账号**（「连接」区的账号列表）：
 
 - 再用任意方式登录一个新账号 → 自动加入列表并成为「当前」账号；**同一账号不会重复添加**（按上游 `same()` 语义判重：uid + enterpriseId 相同即同账号，API Key 按 key 判重），命中就覆盖原账号。
-- 每行可「设为当前」（切换，不删凭据）、「重命名」（仅本地显示名）、「移除」（删该账号凭据；还有别的账号时自动切到最近使用过的那个）。
+- 每行可「设为当前」（切换，不删凭据）、「重命名」（仅本地显示名，当前账号也能改名）、「移除」（删该账号凭据；还有别的账号时自动切到最近使用过的那个）。
 - 「登出」= 移除当前账号的凭据（`auth.json` 里其他账号保留，全部移除才删文件）。
 - **桌面端签入是单例**：它只读本机桌面端当前账号，无法与浏览器登录的多账号并存。
 - 本地网关永远使用「当前账号」。
@@ -207,10 +207,10 @@ npm run sync-upstream  # 跟进上游（见上）
 
 | 文件 | 覆盖 |
 |---|---|
-| `test/shim.test.mjs` | shim 实例化上游 → hook 集合完整、`config()` 产出模型、`chat.headers`、未登录 `loader() === {}`、`client.auth.set/lock` 落盘、日志不泄漏 token、`validateHooks` 拒绝契约变更 |
+| `test/shim.test.mjs` | shim 实例化上游 → hook 集合完整、`config()` 产出模型、`chat.headers`、未登录 `loader() === {}`、`client.auth.set/lock` 落盘、日志不泄漏 token、`validateHooks` 拒绝契约变更；**未登录时锁文件仍是 legacy `auth.lock`** |
 | `test/models.test.mjs` | 只放行 OpenAI 兼容（`/v2`）模型；Claude（`/v1`）被排除并标记 `reason:'claude'`；语音模型标记 `speech`；用真实 vendor 上游校验全部模型 |
 | `test/authStore.test.mjs` | `auth.json` 0600 写入 / 读回 / 清除；api / desktop 形状；日志与面板描述不含 token |
-| `test/accounts.test.mjs` | **v1 → v2 迁移**（读旧文件自动迁移、落盘 v2、两账号并存、按账号写入不抢当前账号、select / rename / clear）；shim 账号 scope（`runAsAccount` 的 `getAuth` / `client.auth.set` / `lock` 不串号、锁文件按账号分、两个账号的锁互不阻塞）；登录判重（API Key 按 key、OAuth 按上游 `same()`）；**退出 / 移除账号后额度快照仍可读**；`authExpired` 按账号；**state 不含任何 token** |
+| `test/accounts.test.mjs` | **v1 → v2 迁移**（只读路径不写盘、显式 `load()` 才落盘 v2、两账号并存、按账号写入不抢当前账号、select / rename / clear）；shim 账号 scope（`runAsAccount` 的 `getAuth` / `client.auth.set` / `lock` 不串号、锁文件按账号分、两个账号的锁互不阻塞、**带身份的续期按 body 指纹落槽不写进别的账号**）；登录判重（API Key 按 key、OAuth 按上游 `same()`）；**退出 / 移除账号后额度快照仍可读**；`authExpired` 按账号（**移除账号不清掉新当前账号的失效标记**）；**`getUsage` 在账号 scope 内调用上游 hook**；**state 不含任何 token** |
 | `test/usageStats.test.mjs` | `normalizeUsage` 字段映射；SSE usage 嗅探（跨 chunk 切断）；网关 `onUsage`（流式 + 聚合）；`usage-stats.json` 按天 / 模型 / 账号聚合、0600、不含 prompt、保留窗口裁剪、坏文件容错；**MIR 账本过滤 `workbuddy/`+`workbuddy-ai/` 且排除 `error === true`**；账本只读（size/mtime/内容不变）；`usage-cache.json` 只存白名单字段 + 快照上限；controller 两块统计分开且不相加 |
 | `test/gateway.test.mjs` | `/v1/models`；`/v1/chat/completions` 流式**逐块透传**（用「门闩」流证明不是整包缓冲）；非流式聚合；`workbuddy/<id>` 与裸 `<id>` 两种模型 id 都被接受且上游收到原始 id；错 key / 未知模型 / Claude（含带前缀）/ 未登录 / 上游非 2xx 透传；非回环拒绝；`aggregateSse` |
 | `test/contract.test.mjs` | **跨模块契约**：真实 vendored 上游模型 → `mergeHarnessConfig` 注入的 `workbuddy/<raw>` id → 按 MIR 的方式发 `POST {model.apiBase}/chat/completions`（`body.model = model.id`、`Bearer model.apiKey`）→ 网关归一化 → 上游收到 `<raw>` 且 200 |

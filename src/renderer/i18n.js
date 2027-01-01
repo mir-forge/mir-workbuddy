@@ -63,7 +63,6 @@ export const MESSAGES = {
     accountUsageDetail: '额度明细',
     accountUsageHide: '收起明细',
     accountUsageApiKey: 'API Key 无法查询额度',
-    accountUsageRemovedSnapshot: '已移除凭据，下面是上次读取的额度快照（{time}）',
     accountUsageExpired: '登录已失效，请重新登录后再查额度',
 
     optionsSection: '开关',
@@ -238,7 +237,6 @@ export const MESSAGES = {
     accountUsageDetail: 'Usage details',
     accountUsageHide: 'Hide details',
     accountUsageApiKey: 'API key accounts cannot read usage',
-    accountUsageRemovedSnapshot: 'Credentials removed — this is the last usage snapshot ({time})',
     accountUsageExpired: 'Sign-in expired; sign in again to read usage',
 
     optionsSection: 'Options',

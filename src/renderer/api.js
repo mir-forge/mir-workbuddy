@@ -51,10 +51,6 @@ export function onLogin(handler) {
 
 // ---- 多账号 / 额度 / token 统计的薄封装（都走插件自己的 IPC） ---------------------
 
-export function listAccounts() {
-  return invoke('workbuddy:accounts');
-}
-
 export function selectAccount(accountId) {
   return invoke('workbuddy:account:select', { accountId });
 }

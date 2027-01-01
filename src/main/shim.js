@@ -21,7 +21,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { appendFileSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { redactLogText } from './authStore.js';
+import { accountFingerprint, redactLogText } from './authStore.js';
 
 /** 无账号（未登录 / 未知）时使用的锁文件名（与旧单账号版本同名）。 */
 const AUTH_LOCK_FILE = 'auth.lock';
@@ -269,11 +269,14 @@ export async function createWorkBuddyHost({
       async set(payload) {
         const body = payload?.body;
         if (!body || typeof body !== 'object') throw new Error('client.auth.set: missing body');
-        // scope 里的账号：只更新该账号（不切换当前账号）；
-        // 无 scope（例如网关转发时的续期）：写到当前账号，绝不因为 body 缺 uid 而凭空多出一个账号
+        // 目标槽位：scope 账号 > 当前账号（无 scope 时，例如网关转发时的续期）
         const scoped = scopedAccountKey();
         const current = typeof authStore.currentAccountId === 'function' ? authStore.currentAccountId() : null;
-        const target = scoped || current || null;
+        const preferred = scoped || current || null;
+        // body 自带账号身份（uid/enterpriseId/key）且与目标槽位不一致 → 说明中途切过号：
+        // 落到 body 自己指纹的槽位，绝不把 A 的续期写进 B 的槽位；body 不带身份时才认目标槽位
+        const bodyFp = accountFingerprint(body);
+        const target = bodyFp !== 'anon' && preferred && bodyFp !== preferred ? bodyFp : preferred;
         authStore.setAuth(body, target || undefined);
         return true;
       },

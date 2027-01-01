@@ -630,6 +630,10 @@ export function createController({ ctx, dataDir, pluginDir, fetchImpl, logger } 
             key: String(o.key),
             label: String(o.label || o.key),
             description: String(o.description || ''),
+            // 上游自带的 zh 文案（o.labels.zh / o.descriptions.zh）：上游对象字段值不动，
+            // 这里只多带两个中文字段给渲染层按语言取用
+            labelZh: String(o.labels?.zh || o.label || o.key),
+            descriptionZh: String(o.descriptions?.zh || o.description || ''),
             default: o.default === true
           }))
         : [],

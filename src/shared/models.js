@@ -139,3 +139,26 @@ export function modelsFromProviderConfig(provider) {
 export function isUnsupportedReason(item, reason) {
   return Boolean(item) && item.compatible !== true && item.reason === reason;
 }
+
+/**
+ * 把可用模型拆成「免费」「收费」两组（纯函数，稳定顺序）。
+ *
+ * - 只要列表里至少有一个条目的 `free` 是布尔值（实时表），就分组：
+ *   `free === true` → 免费组，其余（含 `free === false` / `null`）→ 收费组；
+ * - `free` 全是 `null`（未登录 / 实时表读取失败，只能走内置静态表）时不分组：
+ *   `grouped: false`，调用方改渲染单个「模型」列表 + 提示，不误导用户。
+ *
+ * @returns {{ grouped:boolean, free:object[], paid:object[], models:object[] }}
+ */
+export function groupModelsByFree(models) {
+  const list = Array.isArray(models) ? models : [];
+  const hasFreeInfo = list.some((m) => m && typeof m.free === 'boolean');
+  if (!hasFreeInfo) return { grouped: false, free: [], paid: [], models: list };
+  const free = [];
+  const paid = [];
+  for (const m of list) {
+    if (m?.free === true) free.push(m);
+    else paid.push(m);
+  }
+  return { grouped: true, free, paid, models: list };
+}

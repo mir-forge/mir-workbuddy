@@ -157,6 +157,16 @@ test('controller boots: upstream loaded, gateway on loopback, models listed, sta
     assert.deepEqual(state.selected.sort(), state.models.map((m) => m.id).sort());
     assert.ok(state.methods.some((m) => m.type === 'api'));
     assert.ok(state.methods.some((m) => m.type === 'oauth'));
+    // 开关文案：英文原样保留 + 上游自带的中文（labels.zh / descriptions.zh）一起带出给渲染层
+    const freeOnly = state.optionDefs.find((o) => o.key === 'free_only');
+    assert.ok(freeOnly, 'free_only option must be present');
+    assert.equal(freeOnly.label, 'Free models only');
+    assert.equal(freeOnly.labelZh, '仅免费模型');
+    assert.match(freeOnly.descriptionZh, /只列出/);
+    for (const o of state.optionDefs) {
+      assert.ok(o.labelZh && o.labelZh !== o.key, `${o.key} must carry a zh label`);
+      assert.ok(o.descriptionZh, `${o.key} must carry a zh description`);
+    }
     assert.ok(state.upstream.vendor.version);
     assert.equal(state.upstream.active.source, 'vendor');
 

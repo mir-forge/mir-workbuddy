@@ -4,7 +4,7 @@
  * 取不到时回退 `navigator.language`。
  */
 
-const MESSAGES = {
+export const MESSAGES = {
   'zh-CN': {
     title: 'WorkBuddy',
     subtitle: '大模型接入',
@@ -19,26 +19,28 @@ const MESSAGES = {
     signInHint: '尚未登录 WorkBuddy。选一种方式登录后即可拉取模型。',
     loginBrowser: '浏览器登录',
     loginDesktop: '桌面端签入',
-    loginApi: 'API Key',
+    loginApi: 'API 密钥',
     loginEnterprise: '企业版',
-    loginApiPlaceholder: '粘贴 WorkBuddy API Key',
-    loginApiSave: '保存 Key',
+    loginApiPlaceholder: '粘贴 WorkBuddy API 密钥',
+    loginApiSave: '保存密钥',
     loginEnterprisePlaceholder: '企业版登录域名，如 acme.sso.copilot.tencent.com',
     loginEnterpriseStart: '企业版登录',
     loginPending: '等待浏览器完成登录…（最多 5 分钟）',
+    loginInstructionBrowser: '请在浏览器中登录 WorkBuddy，完成后会自动结束。',
+    loginInstructionDesktop: '将使用本机 WorkBuddy 桌面端当前登录的账号。',
     loginOpenAgain: '重新打开登录页',
     loginCancel: '取消',
     loginDesktopHint: '使用本机 WorkBuddy 桌面端的签入状态；需要本机已安装并登录桌面端（5.6+ 加密保存则读不到，请改用浏览器登录）。',
     logout: '登出',
     loginFailed: '登录失败：{error}',
     loginSameAccount: '该账号已登录（未重复添加）',
-    desktopMissingDesktop: '未检测到 WorkBuddy 桌面端签入（或桌面端加密保存了 token），请改用浏览器登录或 API Key。',
+    desktopMissingDesktop: '未检测到 WorkBuddy 桌面端签入（或桌面端加密保存了 token），请改用浏览器登录或 API 密钥。',
 
     accountSourceBrowser: '浏览器登录',
     accountSourceDesktop: '桌面端签入',
-    accountSourceKey: 'API Key',
+    accountSourceKey: 'API 密钥',
     accountExpires: '过期于 {time}',
-    accountUid: 'uid {tail}',
+    accountUid: 'UID 尾号 {tail}',
 
     optionsSection: '开关',
     modelsSection: '模型',
@@ -49,6 +51,14 @@ const MESSAGES = {
     liveModels: '实时',
     staticModels: '内置表',
     freeTag: '免费',
+    modelContext: '上下文 {n}',
+    modelOutput: '输出 {n}',
+    modelReasoning: '深度思考',
+    modelVision: '支持图片',
+    modelsFreeGroup: '免费模型（{count}）',
+    modelsPaidGroup: '收费模型（{count}）',
+    modelsGroupHint: '登录后显示免费 / 收费分组',
+    modelsFreeOnlyFiltered: '已开启「仅免费模型」，收费模型已隐藏',
     modelUnsupported: '暂不支持',
     claudeNote: 'Claude 系模型走 Anthropic /v1/messages 协议，MIR Harness 只支持 OpenAI 兼容接口 → 暂不支持（待协议翻译）。',
     speechNote: '语音类模型（TTS / 转写）不是 chat 模型，未列入。',
@@ -75,14 +85,24 @@ const MESSAGES = {
     usageRefresh: '查额度',
     usageLoading: '查询中…',
     usagePlan: '套餐：{plan}',
+    usagePlanFree: '免费套餐',
+    usagePlanPro: '专业版 (Pro)',
+    usagePlanEnterprise: '企业版',
     usageEmpty: '没有额度窗口信息',
+    usageWindowFallback: '暂无额度明细',
+    usageRunsOut: '用完',
     usageSignInExpired: '登录已失效，请重新登录',
     checkinButton: '每日签到',
     checkinRunning: '签到中…',
-    checkinClaimed: '签到成功：{message}',
-    checkinDone: '今天已签到',
-    checkinIneligible: '不可签到：{message}',
+    checkinClaimedDetail: '签到成功（+{credit} 积分，连续 {streak} 天）',
+    checkinClaimedCredit: '签到成功（+{credit} 积分）',
+    checkinClaimedStreak: '签到成功（连续 {streak} 天）',
+    checkinClaimedPlain: '签到成功',
+    checkinDone: '今日已签到',
+    checkinIneligible: '当前账号不符合签到条件',
+    checkinInactive: '签到活动未开启',
     checkinFailed: '签到失败：{message}',
+    checkinFailedUnknown: '未知错误',
     errorLine: '错误：{error}',
 
     upstreamSection: '上游版本',
@@ -131,6 +151,8 @@ const MESSAGES = {
     loginEnterprisePlaceholder: 'Enterprise WorkBuddy domain, e.g. acme.sso.copilot.tencent.com',
     loginEnterpriseStart: 'Enterprise sign-in',
     loginPending: 'Waiting for the browser sign-in to finish… (up to 5 minutes)',
+    loginInstructionBrowser: 'Sign in to WorkBuddy in the browser; this finishes by itself.',
+    loginInstructionDesktop: 'Uses the account WorkBuddy desktop is signed in to.',
     loginOpenAgain: 'Reopen sign-in page',
     loginCancel: 'Cancel',
     loginDesktopHint: 'Uses the sign-in of the WorkBuddy desktop app installed on this machine (5.6+ encrypts its tokens — use browser sign-in then).',
@@ -154,6 +176,14 @@ const MESSAGES = {
     liveModels: 'live',
     staticModels: 'bundled list',
     freeTag: 'free',
+    modelContext: 'context {n}',
+    modelOutput: 'output {n}',
+    modelReasoning: 'reasoning',
+    modelVision: 'vision',
+    modelsFreeGroup: 'Free models ({count})',
+    modelsPaidGroup: 'Paid models ({count})',
+    modelsGroupHint: 'Sign in to see free / paid model groups',
+    modelsFreeOnlyFiltered: '"Free models only" is on — paid models are hidden',
     modelUnsupported: 'not supported yet',
     claudeNote: 'Claude models are served on the Anthropic Messages API (/v1/messages); MIR Harness only speaks OpenAI-compatible endpoints, so they are not supported yet.',
     speechNote: 'Speech models (TTS / transcription) are not chat models and are not listed.',
@@ -180,14 +210,24 @@ const MESSAGES = {
     usageRefresh: 'Load usage',
     usageLoading: 'Loading…',
     usagePlan: 'Plan: {plan}',
+    usagePlanFree: 'Free plan',
+    usagePlanPro: 'Pro',
+    usagePlanEnterprise: 'Enterprise',
     usageEmpty: 'No credit windows reported',
+    usageWindowFallback: 'No credit details',
+    usageRunsOut: 'runs out',
     usageSignInExpired: 'Sign-in expired, please sign in again',
     checkinButton: 'Daily check-in',
     checkinRunning: 'Checking in…',
-    checkinClaimed: 'Checked in: {message}',
+    checkinClaimedDetail: 'Checked in (+{credit} credits, {streak}-day streak)',
+    checkinClaimedCredit: 'Checked in (+{credit} credits)',
+    checkinClaimedStreak: 'Checked in ({streak}-day streak)',
+    checkinClaimedPlain: 'Checked in',
     checkinDone: 'Already checked in today',
-    checkinIneligible: 'Not eligible: {message}',
+    checkinIneligible: 'This account is not eligible for check-in',
+    checkinInactive: 'Check-in is not active',
     checkinFailed: 'Check-in failed: {message}',
+    checkinFailedUnknown: 'Unknown error',
     errorLine: 'Error: {error}',
 
     upstreamSection: 'Upstream',
@@ -257,4 +297,184 @@ export function t(key, params) {
 
 export function useI18n() {
   return { t, currentLocale };
+}
+
+// ---- 上游英文文案 → 中文（只在渲染层做，绝不改上游返回对象的字段值） ----------------------
+
+function isZh() {
+  return currentLocale() === 'zh-CN';
+}
+
+function keptLabel(value) {
+  const v = String(value ?? '').trim();
+  if (!v) return '';
+  if (v === 'vendor') return '内置版';
+  if (v === 'previous') return '上一版本';
+  return v;
+}
+
+/** 把错误信息里 `: detail` 的后缀也一并中文化。 */
+function localizeSuffix(suffix) {
+  const raw = String(suffix ?? '');
+  const m = /^\s*[:：]\s*(.*)$/.exec(raw);
+  if (!m) return raw;
+  return `：${localizeError(m[1])}`;
+}
+
+/**
+ * 高频英文错误 → 中文（按当前语言：en 保留原文，zh-CN 映射成中文）。
+ * 新增映射时把更具体的规则放前面。
+ */
+const ERROR_RULES = [
+  { re: /^not signed in$/i, zh: () => '未登录' },
+  { re: /^API key is empty$/i, zh: () => 'API 密钥为空' },
+  { re: /^sign-in failed$/i, zh: () => '登录失败' },
+  { re: /a WorkBuddy sign-in is already in progress/i, zh: () => '已有登录进行中，请稍候' },
+  {
+    re: /desktop keeps (?:its|this) sign-in encrypted/i,
+    zh: () => 'WorkBuddy 桌面端（5.6+）登录信息已加密，本插件无法读取，请改用「浏览器登录」'
+  },
+  { re: /WorkBuddy desktop isn't signed in/i, zh: () => '未检测到 WorkBuddy 桌面端的登录状态' },
+  {
+    re: /credits unknown with an API key/i,
+    zh: () => 'API 密钥无法查询积分额度，请前往 www.workbuddy.cn 查看'
+  },
+  {
+    re: /lists no prices for this key, and "Free models only" is on/i,
+    zh: () => '当前账号无模型价格信息，且已开启「仅免费模型」'
+  },
+  {
+    re: /lists no free model, and "Free models only" is on/i,
+    zh: () => '当前账号没有免费模型，且已开启「仅免费模型」'
+  },
+  {
+    re: /WorkBuddy's config:\s*HTTP\s*(\d+)/i,
+    zh: (m) => `读取 WorkBuddy 模型配置失败（HTTP ${m[1]}）`
+  },
+  {
+    re: /Not a cloud-hosted enterprise's address/i,
+    zh: () => '不是云托管企业的域名（应以 .sso.copilot.tencent.com、.copilot.qq.com 或 .sso.codebuddy.cn 结尾）'
+  },
+  { re: /^mir-workbuddy plugin context not initialized$/i, zh: () => '插件上下文未就绪' },
+  { re: /^operation failed$/i, zh: () => '操作失败' },
+  {
+    re: /does not expose acpGetHarnessConfig\s*\/\s*acpSetHarnessConfig/i,
+    zh: () => '当前 MIR 版本不支持模型配置接口'
+  },
+  {
+    re: /didn't confirm the sign-in within (\d+) minutes/i,
+    zh: (m) => `WorkBuddy 在 ${m[1]} 分钟内未确认登录，请重新登录`
+  },
+  {
+    re: /answered "not finished yet" for (\d+) minutes(?: \((\d+) checks\))?/i,
+    zh: (m) =>
+      `WorkBuddy 在 ${m[1]} 分钟内一直回答「尚未完成登录」${m[2] ? `（共检查 ${m[2]} 次）` : ''}：登录页未完成本次登录。请重新登录并用隐私窗口打开登录页。`
+  },
+  { re: /the sign-in was cancelled/i, zh: () => '登录已取消' },
+  {
+    re: /^installed\s+(\S+)\s+but activating it failed \(kept ([^)]+)\)(.*)$/i,
+    zh: (m) => `已安装 ${m[1]}，但启用失败（当前保持：${keptLabel(m[2])}）${localizeSuffix(m[3])}`
+  },
+  {
+    re: /^activating\s+(\S+)\s+failed \(kept ([^)]+)\)(.*)$/i,
+    zh: (m) => `启用 ${m[1]} 失败（当前保持：${keptLabel(m[2])}）${localizeSuffix(m[3])}`
+  },
+  {
+    re: /^snapshot\s+(\S+)\s+is not usable(.*)$/i,
+    zh: (m) => `快照 ${m[1]} 不可用${localizeSuffix(m[2])}`
+  },
+  {
+    re: /^cannot read\s+(.+?)\s+metadata from any registry(.*)$/i,
+    zh: (m) => `无法从任何 registry 读取 ${m[1]} 的元数据${localizeSuffix(m[2])}`
+  },
+  { re: /WorkBuddy upstream is not loaded yet/i, zh: () => 'WorkBuddy 上游尚未加载，请稍候' },
+  { re: /WorkBuddy upstream is not loaded/i, zh: () => 'WorkBuddy 上游未加载' },
+  { re: /^upstream not loaded$/i, zh: () => '上游未加载' },
+  { re: /^upstream has no usage hook$/i, zh: () => '上游没有额度查询接口' },
+  { re: /^upstream has no checkin hook$/i, zh: () => '上游没有签到接口' },
+  { re: /^unknown option:\s*(.+)$/i, zh: (m) => `未知开关：${m[1]}` },
+  { re: /^unknown login method index:\s*(.+)$/i, zh: (m) => `未知的登录方式：${m[1]}` },
+  { re: /WorkBuddy sent back no token/i, zh: () => 'WorkBuddy 未返回登录凭证' },
+  { re: /sign-in page isn't https/i, zh: () => 'WorkBuddy 登录页不是 https 地址' },
+  { re: /^gateway apiBase \/ apiKey is required$/i, zh: () => '缺少本地网关的 apiBase / apiKey' },
+  { re: /^request body too large$/i, zh: () => '请求体过大' },
+  {
+    re: /upstream config\(\) produced no OpenAI-compatible models/i,
+    zh: () => '上游配置未产出任何 OpenAI 兼容模型'
+  }
+];
+
+export function localizeError(message) {
+  const text = String(message ?? '').trim();
+  if (!text) return '';
+  if (!isZh()) return text;
+  for (const rule of ERROR_RULES) {
+    const m = rule.re.exec(text);
+    if (m) return rule.zh(m, text);
+  }
+  return text;
+}
+
+/** 登录方式自带的英文说明（上游 `authorize()` 的 instructions）→ 中文。 */
+export function localizeInstruction(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return '';
+  if (!isZh()) return raw;
+  if (/^Sign in to WorkBuddy in the browser/i.test(raw)) return t('loginInstructionBrowser');
+  if (/^Uses the account WorkBuddy desktop is signed in to/i.test(raw)) return t('loginInstructionDesktop');
+  return raw;
+}
+
+/** 额度套餐名（上游 usage.plan）：Free plan / Pro / Enterprise → 中文。 */
+export function localizeUsagePlan(plan) {
+  const raw = String(plan ?? '').trim();
+  if (!raw) return '';
+  if (!isZh()) return raw;
+  if (/^free plan$/i.test(raw)) return t('usagePlanFree');
+  if (/^pro$/i.test(raw)) return t('usagePlanPro');
+  if (/^enterprise$/i.test(raw)) return t('usagePlanEnterprise');
+  return raw;
+}
+
+const WINDOW_NAME_ZH = {
+  Credits: '套餐基础积分',
+  'Extra credits': '额外积分',
+  'Total credits': '总积分',
+  'Prepaid credits': '预付积分'
+};
+
+/** 额度窗口名（上游 window.name）→ 中文（不动上游对象，只在渲染层映射）。 */
+export function localizeWindowName(name) {
+  const raw = String(name ?? '').trim();
+  if (!raw) return '';
+  if (!isZh()) return raw;
+  if (WINDOW_NAME_ZH[raw]) return WINDOW_NAME_ZH[raw];
+  const est = /^(.*?)\s*tokens\s*\(est\.\)$/i.exec(raw);
+  if (est) return `${est[1]} token 额度（估算）`;
+  const tok = /^(.*?)\s*tokens$/i.exec(raw);
+  if (tok) return `${tok[1]} token 额度`;
+  return raw.replace(/\s*\(est\.\)$/i, '（估算）');
+}
+
+/** 额度 `display` 里的 ` credits` → ` 积分`。 */
+export function localizeCreditDisplay(display) {
+  const raw = String(display ?? '');
+  if (!raw) return '';
+  if (!isZh()) return raw;
+  return raw.replace(/\s+credits?\b/gi, ' 积分');
+}
+
+/** 签到结果里的上游 message → 中文。 */
+export function localizeCheckinMessage(message) {
+  const raw = String(message ?? '').trim();
+  if (!raw) return '';
+  if (!isZh()) return raw;
+  if (/check-in needs a signed-in account, not an API key/i.test(raw)) {
+    return '签到需要已登录的账号，API 密钥不支持签到';
+  }
+  if (/check-in takes WorkBuddy's own app/i.test(raw)) return '签到需要使用 WorkBuddy 官方客户端';
+  if (/^not signed in$/i.test(raw)) return '未登录';
+  const prefix = /^check-in:\s*(.+)$/i.exec(raw);
+  if (prefix) return `签到：${localizeError(prefix[1])}`;
+  return localizeError(raw);
 }

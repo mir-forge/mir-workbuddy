@@ -74,6 +74,13 @@
   color: var(--text-tertiary, #6b7280);
 }
 
+.wb-subh {
+  margin: 8px 0 2px;
+  font-size: var(--text-xs, 12px);
+  font-weight: 600;
+  color: var(--text-secondary, #a1a1aa);
+}
+
 .wb-line {
   margin: 3px 0;
   font-size: var(--text-sm, 13px);

@@ -78,7 +78,7 @@ function readBody(req, limitBytes = 32 * 1024 * 1024) {
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > limitBytes) {
-        reject(Object.assign(new Error('request body too large'), { statusCode: 413 }));
+        reject(Object.assign(new Error('请求体过大'), { statusCode: 413 }));
         req.destroy();
         return;
       }
@@ -194,7 +194,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     const provided = headerKey(req);
     // 拉了模型列表不算敏感：没带 key 也允许；带了但不对则拒绝
     if (apiKey && provided && provided !== apiKey) {
-      return openAiError(res, 401, 'invalid gateway api key', { type: 'authentication_error', code: 'invalid_api_key' });
+      return openAiError(res, 401, '本地网关 API 密钥无效', { type: 'authentication_error', code: 'invalid_api_key' });
     }
     const { models } = await listModels({ live: true });
     const created = Math.floor(Date.now() / 1000);
@@ -215,22 +215,22 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
 
   async function handleChat(req, res) {
     if (!keyMatches(req)) {
-      return openAiError(res, 401, 'invalid gateway api key', { type: 'authentication_error', code: 'invalid_api_key' });
+      return openAiError(res, 401, '本地网关 API 密钥无效', { type: 'authentication_error', code: 'invalid_api_key' });
     }
     let raw;
     try {
       raw = await readBody(req);
     } catch (err) {
-      return openAiError(res, err?.statusCode || 400, err?.message || 'failed to read request body');
+      return openAiError(res, err?.statusCode || 400, err?.message || '读取请求体失败');
     }
     let body;
     try {
       body = JSON.parse(raw.toString('utf8') || '{}');
     } catch {
-      return openAiError(res, 400, 'request body is not valid JSON');
+      return openAiError(res, 400, '请求体不是合法 JSON（request body is not valid JSON）');
     }
     const requestedModel = String(body?.model ?? '').trim();
-    if (!requestedModel) return openAiError(res, 400, 'request is missing "model"');
+    if (!requestedModel) return openAiError(res, 400, '请求缺少 "model" 字段（request is missing "model"）');
     // `workbuddy/<id>`（MIR Harness 里注入的 id）与裸 `<id>` 都接受
     const modelId = normalizeRequestedModelId(requestedModel);
 
@@ -238,7 +238,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
     try {
       listed = await listModels({ live: false });
     } catch (err) {
-      return openAiError(res, 503, `WorkBuddy model list unavailable: ${err?.message || err}`, { type: 'server_error' });
+      return openAiError(res, 503, `WorkBuddy 模型列表不可用：${err?.message || err}`, { type: 'server_error' });
     }
     let model = listed.models.find((m) => m.id === modelId);
     if (!model) {
@@ -255,25 +255,25 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
       if (blocked) {
         const message =
           blocked.reason === 'claude'
-            ? `WorkBuddy model "${requestedModel}" is served on the Anthropic Messages API (/v1/messages); MIR Harness only speaks OpenAI-compatible /chat/completions, so Claude models are not supported yet`
-            : `WorkBuddy model "${requestedModel}" is not an OpenAI-compatible chat model`;
+            ? `WorkBuddy 模型 "${requestedModel}" 走 Anthropic Messages API（/v1/messages），MIR Harness 只支持 OpenAI 兼容的 /chat/completions，暂不支持 Claude 系模型（Claude models are not supported yet: served on the Anthropic Messages API /v1/messages; MIR Harness only speaks OpenAI-compatible /chat/completions）`
+            : `WorkBuddy 模型 "${requestedModel}" 不是 OpenAI 兼容的 chat 模型（not an OpenAI-compatible chat model）`;
         return openAiError(res, 400, message, { code: `unsupported_model:${blocked.reason || 'other'}` });
       }
-      return openAiError(res, 404, `unknown model: ${requestedModel}`, { code: 'model_not_found' });
+      return openAiError(res, 404, `未知模型：${requestedModel}（unknown model: ${requestedModel}）`, { code: 'model_not_found' });
     }
 
     const hostObj = getHost();
     if (!hostObj?.hooks?.auth?.loader) {
-      return openAiError(res, 503, 'WorkBuddy upstream is not loaded', { type: 'server_error' });
+      return openAiError(res, 503, 'WorkBuddy 上游未加载', { type: 'server_error' });
     }
     let loader;
     try {
       loader = await hostObj.hooks.auth.loader(hostObj.getAuth);
     } catch (err) {
-      return openAiError(res, 502, `WorkBuddy auth failed: ${err?.message || err}`, { type: 'upstream_error' });
+      return openAiError(res, 502, `WorkBuddy 鉴权失败：${err?.message || err}`, { type: 'upstream_error' });
     }
     if (!loader || typeof loader.fetch !== 'function') {
-      return openAiError(res, 401, 'WorkBuddy is not signed in — open the WorkBuddy panel and sign in first', {
+      return openAiError(res, 401, '尚未登录 WorkBuddy —— 请打开 WorkBuddy 面板先登录', {
         type: 'authentication_error',
         code: 'workbuddy_not_signed_in'
       });
@@ -298,11 +298,11 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
       upstream = await loader.fetch(upstreamRequest);
     } catch (err) {
       log.warn(`[mir-workbuddy] upstream request failed: ${err?.message || err}`);
-      return openAiError(res, 502, `WorkBuddy request failed: ${err?.message || err}`, { type: 'upstream_error' });
+      return openAiError(res, 502, `WorkBuddy 请求失败：${err?.message || err}`, { type: 'upstream_error' });
     }
 
     if (!upstream || typeof upstream !== 'object') {
-      return openAiError(res, 502, 'WorkBuddy upstream returned no response', { type: 'upstream_error' });
+      return openAiError(res, 502, 'WorkBuddy 上游无响应', { type: 'upstream_error' });
     }
 
     if (!upstream.ok) {
@@ -320,7 +320,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
         'x-mir-workbuddy-upstream-status': String(upstream.status ?? '')
       };
       let payloadOut = text;
-      if (!payloadOut) payloadOut = JSON.stringify({ error: { message: `WorkBuddy returned HTTP ${upstream.status}`, type: 'upstream_error' } });
+      if (!payloadOut) payloadOut = JSON.stringify({ error: { message: `WorkBuddy 返回 HTTP ${upstream.status}`, type: 'upstream_error' } });
       res.writeHead(status, { ...headers, 'content-length': Buffer.byteLength(payloadOut) });
       res.end(payloadOut);
       return;
@@ -359,7 +359,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
       return sendJson(res, 200, aggregated);
     } catch (err) {
       log.warn(`[mir-workbuddy] failed to aggregate upstream stream: ${err?.message || err}`);
-      return openAiError(res, 502, 'WorkBuddy returned an unreadable stream', { type: 'upstream_error' });
+      return openAiError(res, 502, 'WorkBuddy 返回了无法解析的流', { type: 'upstream_error' });
     }
   }
 
@@ -422,7 +422,7 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
   async function handle(req, res) {
     try {
       if (!isLoopbackAddress(req.socket?.remoteAddress)) {
-        return openAiError(res, 403, 'WorkBuddy gateway only serves loopback requests', { type: 'permission_error' });
+        return openAiError(res, 403, 'WorkBuddy 网关只接受本机回环请求', { type: 'permission_error' });
       }
       const parsed = new URL(req.url || '/', 'http://127.0.0.1');
       const path = parsed.pathname.replace(/\/+$/, '') || '/';
@@ -431,11 +431,11 @@ export function createGateway({ getHost, listModels, logger, apiKey, host = GATE
       }
       if (path === '/v1/models' && req.method === 'GET') return await handleModels(req, res);
       if (path === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res);
-      return openAiError(res, 404, `no such route: ${req.method} ${parsed.pathname}`);
+      return openAiError(res, 404, `无此路由：${req.method} ${parsed.pathname}`);
     } catch (err) {
       log.error(`[mir-workbuddy] gateway error: ${err?.message || err}`);
       if (!res.headersSent) {
-        openAiError(res, 500, `gateway error: ${err?.message || err}`, { type: 'server_error' });
+        openAiError(res, 500, `网关错误：${err?.message || err}`, { type: 'server_error' });
       } else {
         try {
           res.end();

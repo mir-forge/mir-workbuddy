@@ -29,8 +29,7 @@
 
           <!-- sign-in pending -->
           <div v-if="state.login && state.login.pending" class="wb-pending">
-            <p class="wb-line">{{ state.login.instructions || t('loginPending') }}</p>
-            <p class="wb-line wb-dim">{{ t('loginPending') }}</p>
+            <p class="wb-line">{{ loginInstructionText }}</p>
             <div class="wb-actions">
               <button v-if="state.login.url" class="wb-link" type="button" @click="reopenLogin">
                 {{ t('loginOpenAgain') }}
@@ -68,7 +67,7 @@
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
-                :placeholder="apiMethod.placeholder || t('loginApiPlaceholder')"
+                :placeholder="t('loginApiPlaceholder')"
                 @keydown.enter="saveApiKey"
               />
               <button class="wb-btn" type="button" :disabled="!apiKeyDraft.trim() || loginBusy" @click="saveApiKey">
@@ -83,7 +82,7 @@
                 class="wb-field"
                 type="text"
                 spellcheck="false"
-                :placeholder="enterpriseMethod.prompts?.[0]?.placeholder || t('loginEnterprisePlaceholder')"
+                :placeholder="t('loginEnterprisePlaceholder')"
                 @keydown.enter="startEnterprise"
               />
               <button
@@ -106,20 +105,23 @@
           </div>
 
           <!-- options -->
-          <div v-if="optionDefs.length" class="wb-options">
-            <label v-for="o in optionDefs" :key="o.key" class="wb-check-row">
-              <input
-                class="wb-check"
-                type="checkbox"
-                :checked="state.options[o.key] === true"
-                @change="setOption(o.key, $event.target.checked)"
-              />
-              <span class="wb-check-main">
-                <span class="wb-check-title">{{ o.label }}</span>
-                <span class="wb-check-desc">{{ o.description }}</span>
-              </span>
-            </label>
-          </div>
+          <template v-if="optionDefs.length">
+            <h4 class="wb-subh">{{ t('optionsSection') }}</h4>
+            <div class="wb-options">
+              <label v-for="o in optionDefs" :key="o.key" class="wb-check-row">
+                <input
+                  class="wb-check"
+                  type="checkbox"
+                  :checked="state.options[o.key] === true"
+                  @change="setOption(o.key, $event.target.checked)"
+                />
+                <span class="wb-check-main">
+                  <span class="wb-check-title">{{ optionLabel(o) }}</span>
+                  <span class="wb-check-desc">{{ optionDescription(o) }}</span>
+                </span>
+              </label>
+            </div>
+          </template>
         </section>
 
         <!-- ============================ models ============================ -->
@@ -138,27 +140,34 @@
             </button>
           </div>
           <p v-if="state.liveError" class="wb-line wb-error">
-            {{ t('liveErrorLine', { error: state.liveError }) }}
+            {{ t('liveErrorLine', { error: localizeError(state.liveError) }) }}
           </p>
 
-          <ul v-if="state.models.length" class="wb-list">
-            <li v-for="m in state.models" :key="m.id" class="wb-row">
-              <label class="wb-check-row wb-check-row-inline">
-                <input
-                  class="wb-check"
-                  type="checkbox"
-                  :checked="selectedSet.has(m.id)"
-                  :disabled="modelsBusy"
-                  @change="toggleModel(m.id, $event.target.checked)"
-                />
-                <span class="wb-check-main">
-                  <span class="wb-check-title">{{ m.name }} <span class="wb-dim">{{ m.id }}</span></span>
-                  <span class="wb-check-desc">{{ modelMeta(m) }}</span>
-                </span>
-              </label>
-              <span v-if="m.free === true" class="wb-tag">{{ t('freeTag') }}</span>
-            </li>
-          </ul>
+          <template v-if="state.models.length">
+            <p v-if="!modelGroups.grouped" class="wb-line wb-dim">{{ t('modelsGroupHint') }}</p>
+            <p v-if="freeOnlyFiltered" class="wb-line wb-dim">{{ t('modelsFreeOnlyFiltered') }}</p>
+            <template v-for="sec in modelSections" :key="sec.key">
+              <h4 v-if="sec.title" class="wb-subh">{{ sec.title }}</h4>
+              <ul v-if="sec.models.length" class="wb-list">
+                <li v-for="m in sec.models" :key="m.id" class="wb-row">
+                  <label class="wb-check-row wb-check-row-inline">
+                    <input
+                      class="wb-check"
+                      type="checkbox"
+                      :checked="selectedSet.has(m.id)"
+                      :disabled="modelsBusy"
+                      @change="toggleModel(m.id, $event.target.checked)"
+                    />
+                    <span class="wb-check-main">
+                      <span class="wb-check-title">{{ m.name }} <span class="wb-dim">{{ m.id }}</span></span>
+                      <span class="wb-check-desc">{{ modelMeta(m) }}</span>
+                    </span>
+                  </label>
+                  <span v-if="m.free === true" class="wb-tag">{{ t('freeTag') }}</span>
+                </li>
+              </ul>
+            </template>
+          </template>
           <p v-else class="wb-line wb-dim">{{ t('noModels') }}</p>
 
           <template v-if="state.unsupportedModels.length">
@@ -211,12 +220,12 @@
           </div>
           <p v-if="checkinMsg" class="wb-line" :class="{ 'wb-error': checkinError }">{{ checkinMsg }}</p>
           <template v-if="usage">
-            <p v-if="usage.error" class="wb-line wb-error">{{ t('errorLine', { error: usage.error }) }}</p>
+            <p v-if="usage.error" class="wb-line wb-error">{{ t('errorLine', { error: localizeError(usage.error) }) }}</p>
             <template v-else>
-              <p class="wb-line">{{ t('usagePlan', { plan: usage.plan || '-' }) }}</p>
+              <p class="wb-line">{{ t('usagePlan', { plan: localizeUsagePlan(usage.plan) || '-' }) }}</p>
               <ul v-if="(usage.windows || []).length" class="wb-kv">
                 <li v-for="(w, i) in usage.windows || []" :key="i">
-                  <span class="wb-k">{{ w.name }}</span>
+                  <span class="wb-k">{{ localizeWindowName(w.name) }}</span>
                   <span class="wb-v">{{ windowText(w) }}</span>
                 </li>
               </ul>
@@ -285,7 +294,17 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import { invoke, notify, onChanged, onLogin, getPluginContext } from '../api';
-import { t } from '../i18n';
+import {
+  t,
+  currentLocale,
+  localizeError,
+  localizeInstruction,
+  localizeUsagePlan,
+  localizeWindowName,
+  localizeCreditDisplay,
+  localizeCheckinMessage
+} from '../i18n';
+import { groupModelsByFree } from '../../shared/models.js';
 import { applyHarnessModels, unwireHarnessModels } from '../harness';
 import { ensureHarnessWiring } from '../sync';
 
@@ -344,7 +363,7 @@ async function refresh() {
   try {
     assignState(await invoke('workbuddy:state'));
   } catch (err) {
-    notify(`WorkBuddy: ${err?.message || err}`, 'error');
+    notify(`WorkBuddy: ${errText(err)}`, 'error');
   } finally {
     busy.value = false;
   }
@@ -356,7 +375,7 @@ function cap(s) {
 }
 
 const headerHint = computed(() => {
-  if (state.error) return state.error;
+  if (state.error) return localizeError(state.error);
   if (!state.gateway?.running) return t('gatewayDown');
   return `${state.gateway.apiBase}`;
 });
@@ -380,6 +399,35 @@ const desktopMethod = computed(
 );
 
 const optionDefs = computed(() => state.optionDefs || []);
+
+function optionLabel(o) {
+  if (!o) return '';
+  return currentLocale() === 'zh-CN' ? o.labelZh || o.label || '' : o.label || o.labelZh || '';
+}
+
+function optionDescription(o) {
+  if (!o) return '';
+  return currentLocale() === 'zh-CN' ? o.descriptionZh || o.description || '' : o.description || o.descriptionZh || '';
+}
+
+const loginInstructionText = computed(
+  () => localizeInstruction(state.login?.instructions) || t('loginPending')
+);
+
+const modelGroups = computed(() => groupModelsByFree(state.models || []));
+
+const modelSections = computed(() => {
+  const groups = modelGroups.value;
+  if (!groups.grouped) return [{ key: 'all', title: '', models: groups.models }];
+  return [
+    { key: 'free', title: t('modelsFreeGroup', { count: groups.free.length }), models: groups.free },
+    { key: 'paid', title: t('modelsPaidGroup', { count: groups.paid.length }), models: groups.paid }
+  ];
+});
+
+const freeOnlyFiltered = computed(
+  () => state.options?.free_only === true && modelGroups.value.grouped && modelGroups.value.paid.length === 0
+);
 
 const selectedSet = computed(() => new Set(state.selected || []));
 const selectedModels = computed(() => (state.models || []).filter((m) => selectedSet.value.has(m.id)));
@@ -415,17 +463,24 @@ const latestLine = computed(() => {
   return t('upstreamLatestNew', { version: latest.latest });
 });
 
+function errText(err) {
+  return localizeError(err?.message ?? String(err));
+}
+
 function methodLabel(method) {
-  if (/browser/i.test(method.label)) return t('loginBrowser');
-  if (/desktop/i.test(method.label)) return t('loginDesktop');
-  if (method.type === 'api') return t('loginApi');
+  // 企业版登录的 label 里也带 "(browser)"：必须先判企业版，否则会被误判成浏览器登录
   if (method.prompts && method.prompts.length) return t('loginEnterprise');
+  if (/enterprise|企业/i.test(method.label || '')) return t('loginEnterprise');
+  if (/desktop/i.test(method.label || '')) return t('loginDesktop');
+  if (method.type === 'api') return t('loginApi');
+  if (/browser/i.test(method.label || '')) return t('loginBrowser');
   return method.label;
 }
 
 function loginErrorText(error) {
-  const text = String(error || '');
-  if (/desktop/i.test(text) && /sign|signed|加密|encrypted|isn't/i.test(text) && !state.signedIn) {
+  const text = localizeError(error);
+  // 已经说清楚该改用「浏览器登录」的，不再重复追加桌面端提示
+  if (/桌面端/.test(text) && !/浏览器登录/.test(text) && !state.signedIn) {
     return `${t('loginFailed', { error: text })} · ${t('desktopMissingDesktop')}`;
   }
   return t('loginFailed', { error: text });
@@ -433,11 +488,12 @@ function loginErrorText(error) {
 
 function modelMeta(m) {
   const parts = [];
-  if (m.contextWindow) parts.push(`${formatTokens(m.contextWindow)} ctx`);
-  if (m.maxTokens) parts.push(`${formatTokens(m.maxTokens)} out`);
-  if (m.reasoning) parts.push('reasoning');
-  if (m.supportsImages) parts.push('vision');
-  if (m.rate !== null && m.rate !== undefined) parts.push(m.rate === 0 ? `x${m.rate}` : `x${m.rate}`);
+  if (m.contextWindow) parts.push(t('modelContext', { n: formatTokens(m.contextWindow) }));
+  if (m.maxTokens) parts.push(t('modelOutput', { n: formatTokens(m.maxTokens) }));
+  if (m.reasoning) parts.push(t('modelReasoning'));
+  if (m.supportsImages) parts.push(t('modelVision'));
+  // 免费模型（rate === 0）不显示倍率；收费模型按实际倍率显示
+  if (typeof m.rate === 'number' && Number.isFinite(m.rate) && m.rate > 0) parts.push(`x${m.rate}`);
   return parts.join(' · ');
 }
 
@@ -462,11 +518,11 @@ function formatTime(ts) {
 
 function windowText(w) {
   const parts = [];
-  if (w.display) parts.push(String(w.display));
+  if (w.display) parts.push(localizeCreditDisplay(w.display));
   else if (w.balance !== undefined) parts.push(String(w.balance));
   if (w.resetsAt) parts.push(`→ ${formatTime(w.resetsAt)}`);
-  if (w.runsOutAt) parts.push(`用完 ${formatTime(w.runsOutAt)}`);
-  return parts.join(' · ') || JSON.stringify(w);
+  if (w.runsOutAt) parts.push(`${t('usageRunsOut')} ${formatTime(w.runsOutAt)}`);
+  return parts.join(' · ') || t('usageWindowFallback');
 }
 
 // ---- actions ----------------------------------------------------------------------
@@ -476,7 +532,7 @@ async function startOauth(method) {
   try {
     await invoke('workbuddy:login:start', { index: method.index });
   } catch (err) {
-    notify(t('loginFailed', { error: err?.message || err }), 'error');
+    notify(t('loginFailed', { error: errText(err) }), 'error');
   } finally {
     loginBusy.value = false;
   }
@@ -492,7 +548,7 @@ async function startEnterprise() {
       inputs: { [enterpriseMethod.value.prompts?.[0]?.key || 'domain']: domain }
     });
   } catch (err) {
-    notify(t('loginFailed', { error: err?.message || err }), 'error');
+    notify(t('loginFailed', { error: errText(err) }), 'error');
   } finally {
     loginBusy.value = false;
   }
@@ -502,7 +558,7 @@ async function reopenLogin() {
   try {
     await invoke('workbuddy:login:reopen');
   } catch (err) {
-    notify(err?.message || String(err), 'error');
+    notify(errText(err), 'error');
   }
 }
 
@@ -510,7 +566,7 @@ async function cancelLogin() {
   try {
     await invoke('workbuddy:login:cancel');
   } catch (err) {
-    notify(err?.message || String(err), 'error');
+    notify(errText(err), 'error');
   }
 }
 
@@ -523,7 +579,7 @@ async function saveApiKey() {
     apiKeyDraft.value = '';
     notify(t('signedIn'), 'success');
   } catch (err) {
-    notify(t('loginFailed', { error: err?.message || err }), 'error');
+    notify(t('loginFailed', { error: errText(err) }), 'error');
   } finally {
     loginBusy.value = false;
   }
@@ -536,7 +592,7 @@ async function logout() {
     usage.value = null;
     checkinMsg.value = '';
   } catch (err) {
-    notify(err?.message || String(err), 'error');
+    notify(errText(err), 'error');
   } finally {
     loginBusy.value = false;
   }
@@ -546,7 +602,7 @@ async function setOption(key, value) {
   try {
     assignState(await invoke('workbuddy:option:set', { key, value }));
   } catch (err) {
-    notify(err?.message || String(err), 'error');
+    notify(errText(err), 'error');
   }
 }
 
@@ -555,7 +611,7 @@ async function refreshModels() {
   try {
     assignState(await invoke('workbuddy:models:refresh'));
   } catch (err) {
-    notify(err?.message || String(err), 'error');
+    notify(errText(err), 'error');
   } finally {
     modelsBusy.value = false;
   }
@@ -566,7 +622,7 @@ async function persistSelection(ids) {
   try {
     assignState(await invoke('workbuddy:select:set', { ids }));
   } catch (err) {
-    notify(err?.message || String(err), 'error');
+    notify(errText(err), 'error');
   } finally {
     modelsBusy.value = false;
   }
@@ -623,7 +679,7 @@ async function wire() {
     notify(msg, 'success');
   } catch (err) {
     wireError.value = true;
-    wireMsg.value = t('wiredError', { error: err?.message || err });
+    wireMsg.value = t('wiredError', { error: errText(err) });
   } finally {
     wireBusy.value = false;
   }
@@ -639,7 +695,7 @@ async function unwire() {
     wireMsg.value = t('wiredRemoved', { count: res.removed.length }).trim();
   } catch (err) {
     wireError.value = true;
-    wireMsg.value = t('wiredError', { error: err?.message || err });
+    wireMsg.value = t('wiredError', { error: errText(err) });
   } finally {
     wireBusy.value = false;
   }
@@ -650,10 +706,29 @@ async function loadUsage() {
   try {
     usage.value = await invoke('workbuddy:usage');
   } catch (err) {
-    usage.value = { error: err?.message || String(err) };
+    usage.value = { error: errText(err) };
   } finally {
     usageBusy.value = false;
   }
+}
+
+function checkinText(res) {
+  const outcome = res?.outcome || 'failed';
+  const message = localizeCheckinMessage(res?.message || '');
+  const credit = Number(res?.credit);
+  const streak = Number(res?.streak);
+  const hasCredit = Number.isFinite(credit) && credit > 0;
+  const hasStreak = Number.isFinite(streak) && streak > 0;
+  if (outcome === 'claimed') {
+    if (hasCredit && hasStreak) return t('checkinClaimedDetail', { credit, streak });
+    if (hasCredit) return t('checkinClaimedCredit', { credit });
+    if (hasStreak) return t('checkinClaimedStreak', { streak });
+    return t('checkinClaimedPlain');
+  }
+  if (outcome === 'done') return t('checkinDone');
+  if (outcome === 'ineligible') return message ? `${t('checkinIneligible')}：${message}` : t('checkinIneligible');
+  if (outcome === 'inactive') return message ? `${t('checkinInactive')}：${message}` : t('checkinInactive');
+  return t('checkinFailed', { message: message || t('checkinFailedUnknown') });
 }
 
 async function doCheckin() {
@@ -662,20 +737,12 @@ async function doCheckin() {
   checkinError.value = false;
   try {
     const res = await invoke('workbuddy:checkin');
+    checkinMsg.value = checkinText(res);
     const outcome = res?.outcome || 'failed';
-    const message = res?.message || '';
-    if (outcome === 'claimed') checkinMsg.value = t('checkinClaimed', { message });
-    else if (outcome === 'done') checkinMsg.value = t('checkinDone');
-    else if (outcome === 'ineligible') {
-      checkinError.value = true;
-      checkinMsg.value = t('checkinIneligible', { message });
-    } else {
-      checkinError.value = true;
-      checkinMsg.value = t('checkinFailed', { message: message || outcome });
-    }
+    checkinError.value = outcome !== 'claimed' && outcome !== 'done';
   } catch (err) {
     checkinError.value = true;
-    checkinMsg.value = t('checkinFailed', { message: err?.message || String(err) });
+    checkinMsg.value = t('checkinFailed', { message: errText(err) });
   } finally {
     checkinBusy.value = false;
   }
@@ -690,7 +757,7 @@ async function checkUpstream() {
     state.latest = res;
   } catch (err) {
     upstreamError.value = true;
-    upstreamMsg.value = t('upstreamInstallError', { error: err?.message || err });
+    upstreamMsg.value = t('upstreamInstallError', { error: errText(err) });
   } finally {
     upstreamBusy.value = '';
   }
@@ -708,7 +775,7 @@ async function installUpstream(version) {
     assignState(await invoke('workbuddy:state'));
   } catch (err) {
     upstreamError.value = true;
-    upstreamMsg.value = t('upstreamInstallError', { error: err?.message || err });
+    upstreamMsg.value = t('upstreamInstallError', { error: errText(err) });
   } finally {
     upstreamBusy.value = '';
   }
@@ -724,7 +791,7 @@ async function activateUpstream(version) {
     assignState(await invoke('workbuddy:state'));
   } catch (err) {
     upstreamError.value = true;
-    upstreamMsg.value = t('upstreamInstallError', { error: err?.message || err });
+    upstreamMsg.value = t('upstreamInstallError', { error: errText(err) });
   } finally {
     upstreamBusy.value = '';
   }
@@ -739,7 +806,7 @@ async function removeSnapshot(version) {
     assignState(await invoke('workbuddy:state'));
   } catch (err) {
     upstreamError.value = true;
-    upstreamMsg.value = t('upstreamInstallError', { error: err?.message || err });
+    upstreamMsg.value = t('upstreamInstallError', { error: errText(err) });
   } finally {
     upstreamBusy.value = '';
   }

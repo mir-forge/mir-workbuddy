@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ANTHROPIC_NPM,
   OPENAI_NPM,
+  groupModelsByFree,
   isAnthropicModel,
   isOpenAiCompatibleUrl,
   isSpeechModel,
@@ -31,6 +32,7 @@ test('normalizeModelTable keeps /v2 OpenAI-compatible models and excludes Claude
   assert.equal(models[0].contextWindow, 1_000_000);
   assert.equal(models[0].maxTokens, 131_072);
   assert.equal(models[0].reasoning, true);
+  assert.equal(models[0].free, null, 'the static config model carries no free flag');
 
   const claude = unsupported.find((m) => m.id === 'claude-sonnet-4-5');
   assert.ok(claude, 'claude model should be reported as unsupported');
@@ -41,6 +43,76 @@ test('normalizeModelTable keeps /v2 OpenAI-compatible models and excludes Claude
   const speech = unsupported.find((m) => m.id === 'workbuddy-tts');
   assert.ok(speech);
   assert.equal(speech.reason, 'speech');
+});
+
+test('groupModelsByFree splits free and paid models into stable-order groups', () => {
+  const models = [
+    { id: 'a', free: false },
+    { id: 'b', free: true },
+    { id: 'c', free: false },
+    { id: 'd', free: true }
+  ];
+  const grouped = groupModelsByFree(models);
+  assert.equal(grouped.grouped, true);
+  assert.deepEqual(grouped.free.map((m) => m.id), ['b', 'd']);
+  assert.deepEqual(grouped.paid.map((m) => m.id), ['a', 'c']);
+  assert.equal(grouped.models, models);
+  // 两组都不丢模型
+  assert.equal(grouped.free.length + grouped.paid.length, models.length);
+});
+
+test('groupModelsByFree treats an all-null free column as unknown (no grouping, single list)', () => {
+  const models = [
+    { id: 'a', free: null },
+    { id: 'b', free: null }
+  ];
+  const grouped = groupModelsByFree(models);
+  assert.equal(grouped.grouped, false);
+  assert.deepEqual(grouped.free, []);
+  assert.deepEqual(grouped.paid, []);
+  assert.deepEqual(grouped.models.map((m) => m.id), ['a', 'b']);
+
+  // 空列表 / 非数组也不报错
+  assert.equal(groupModelsByFree([]).grouped, false);
+  assert.equal(groupModelsByFree(null).grouped, false);
+  assert.deepEqual(groupModelsByFree(undefined).models, []);
+});
+
+test('groupModelsByFree groups as soon as one entry carries a boolean free flag', () => {
+  const grouped = groupModelsByFree([
+    { id: 'paid', free: false },
+    { id: 'legacy', free: null },
+    { id: 'free', free: true }
+  ]);
+  assert.equal(grouped.grouped, true);
+  assert.deepEqual(grouped.free.map((m) => m.id), ['free']);
+  assert.deepEqual(grouped.paid.map((m) => m.id), ['paid', 'legacy']);
+});
+
+test('normalized live models split into free / paid groups (free true vs false)', () => {
+  const live = {
+    'deepseek-v4.1-flash': {
+      id: 'deepseek-v4.1-flash',
+      name: 'Deepseek-V4.1-Flash',
+      api: { id: 'deepseek-v4.1-flash', url: 'https://copilot.tencent.com/v2', npm: OPENAI_NPM },
+      free: true,
+      rate: 0
+    },
+    'glm-5.3': {
+      id: 'glm-5.3',
+      name: 'GLM-5.3',
+      api: { id: 'glm-5.3', url: 'https://copilot.tencent.com/v2', npm: OPENAI_NPM },
+      free: false,
+      rate: 0.5
+    }
+  };
+  const { models } = normalizeModelTable(live, { apiUrl: 'https://copilot.tencent.com/v2', npm: OPENAI_NPM });
+  const grouped = groupModelsByFree(models);
+  assert.equal(grouped.grouped, true);
+  assert.deepEqual(grouped.free.map((m) => m.id), ['deepseek-v4.1-flash']);
+  assert.deepEqual(grouped.paid.map((m) => m.id), ['glm-5.3']);
+  assert.equal(grouped.free[0].rate, 0);
+  assert.equal(grouped.paid[0].rate, 0.5);
 });
 
 test('normalizeModelTable handles the live provider.models shape (api.url per model)', () => {

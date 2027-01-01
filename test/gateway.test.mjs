@@ -240,23 +240,29 @@ test('gateway rejects wrong key, unknown model, claude models and unsigned-in ac
 
     const badKey = await post({ model: 'glm-5.3', messages: [] }, 'wrong-key');
     assert.equal(badKey.status, 401);
-    assert.equal((await badKey.json()).error.code, 'invalid_api_key');
+    const badKeyErr = (await badKey.json()).error;
+    assert.equal(badKeyErr.code, 'invalid_api_key');
+    assert.equal(badKeyErr.message, '本地网关 API 密钥无效');
 
     const noKey = await post({ model: 'glm-5.3', messages: [] }, '');
     assert.equal(noKey.status, 401);
 
     const missingModel = await post({ messages: [] });
     assert.equal(missingModel.status, 400);
+    assert.match((await missingModel.json()).error.message, /请求缺少 "model" 字段/);
 
     const unknown = await post({ model: 'gpt-404', messages: [] });
     assert.equal(unknown.status, 404);
-    assert.equal((await unknown.json()).error.code, 'model_not_found');
+    const unknownErr = (await unknown.json()).error;
+    assert.equal(unknownErr.code, 'model_not_found');
+    assert.match(unknownErr.message, /未知模型：gpt-404/);
 
     const claude = await post({ model: 'claude-sonnet-4-5', messages: [] });
     assert.equal(claude.status, 400);
     const claudeErr = (await claude.json()).error;
     assert.match(claudeErr.code, /unsupported_model:claude/);
     assert.match(claudeErr.message, /Anthropic Messages|\/v1\/messages/);
+    assert.match(claudeErr.message, /暂不支持 Claude 系模型/);
   });
 
   await withGateway({ signedIn: false }, async ({ base, apiKey }) => {
@@ -268,7 +274,8 @@ test('gateway rejects wrong key, unknown model, claude models and unsigned-in ac
     assert.equal(res.status, 401);
     const err = (await res.json()).error;
     assert.equal(err.code, 'workbuddy_not_signed_in');
-    assert.match(err.message, /sign in/i);
+    assert.match(err.message, /尚未登录 WorkBuddy/);
+    assert.match(err.message, /WorkBuddy 面板/);
   });
 });
 
